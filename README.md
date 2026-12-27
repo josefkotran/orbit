@@ -6,8 +6,8 @@ s Vulkanem), takže zvuk nikam neodchází.
 
 **Kontrola přepisu** (když ji zapneš): Claude přečte text diktátu, najde slova, která Whisper špatně slyšel
 („zahřízení“, „proskoumej“, „sešn“), a Orbit napíše rovnou opravený text. Přesnější je s druhým rozpoznávačem
-NVIDIA Canary, který diktát přepíše ještě jednou na procesoru: kde se oba shodnou, text se vloží hned, kde ne,
-Orbit počká asi 3 s na Clauda.
+NVIDIA Canary, který diktát přepíše ještě jednou, taky na grafice: kde se oba shodnou, text se vloží hned, kde ne,
+Orbit počká asi vteřinu na Clauda.
 
 Když pracuješ s **Claude Code**, Orbit nad plovoucím mikrofonem ukazuje limity a stav relací, přečte ti hotové
 odpovědi a hlasový agent ti pošle zadání do relace, až mu řekneš „jo“.
@@ -36,7 +36,7 @@ Web: **https://orbit.easya.cz**
 - Grafiku s Vulkanem (NVIDIA, AMD, Intel). Na large-v3 aspoň 6 GB paměti grafiky, jinak Orbit vezme rychlejší
   turbo. Bez grafiky přepisuje procesor, jen pomalu.
 - Místo na model: 3,1 GB (turbo 1,6 GB), stáhne se při prvním spuštění. Druhý rozpoznávač pro kontrolu přepisu
-  (volitelný) zabere 4 GB na disku a za běhu asi 3,5 GB paměti.
+  (volitelný) zabere 1,1 GB na disku a za běhu 1,3 GB paměti grafiky (na kartě pod 8 GB běží na procesoru).
 - Volitelně Claude Code s vlastním předplatným Claude (limity, relace, předčítání, hlasový agent, spouštění úkolů
   z poznámek) a Google Chrome (otevírání stránek hlasem).
 

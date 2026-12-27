@@ -2,7 +2,8 @@
 fix goes into the window in place of the misheard words and a click on the bubble takes it back; after a key or click
 of the user's it stays out of the window (in the history, and on the clipboard on a click); a dictation typed after
 the checked one is typed again behind the fix; "Odešli" waits for the fix; a long text in a terminal isn't retyped;
-the last piece goes to Whisper and Canary without the silence after the last word.
+the last piece goes to Whisper and Canary without the silence after the last word; how long Canary and Claude are
+waited for, and the log line with the times. Also Whisper's server started again when nobody needs it (_renew_server).
 
     .venv\\Scripts\\python.exe -m unittest discover -s tests -p "test_ui*.py"
 """
@@ -16,6 +17,8 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
+from unittest.mock import MagicMock
 
 ROOT = Path(os.environ.get("ORBIT_TEST_ROOT") or Path(__file__).resolve().parent.parent)  # another copy: before/after
 if "app.config" not in sys.modules:  # nothing a test does may touch the real data folder or Claude Code
@@ -30,7 +33,7 @@ from concurrent.futures import Future  # noqa: E402
 
 import numpy as np  # noqa: E402
 
-from app import editing, history, main  # noqa: E402
+from app import canary, check, config, downloads, editing, history, learning, main  # noqa: E402
 
 WINDOW = 5
 
@@ -114,6 +117,7 @@ class Stub:
         self.ptt = SimpleNamespace(watch_clicks=lambda on: None)
         self.notes, self.clicks, self.quiet = [], [], []
         self.history_window = None
+        self.second_opinion = None
         self.pending = 0
         self._watching = False
         self.bridge = SimpleNamespace(checked=SimpleNamespace(emit=self._checked),
@@ -362,6 +366,217 @@ class CheckFirst(Base):
         self.assertTrue(take.late)
         self.assertEqual(self.field.text, "Pushni to na git. ")
         self.assertIn("Opraveno: Pouští → Pushni. Klikni sem a vrátím původní.", self.d.notes[-1])
+
+
+    def test_canary_is_waited_for_a_moment_longer_than_whisper(self):
+        """Before the text goes in: grace_s from when Whisper's text is ready. After it (nobody waits): 10 s from the
+        key's release, as before."""
+        take = main.Take("")
+        take.second = [Future()]  # it never comes
+        now = time.perf_counter()
+
+        def waited(before_typing):
+            t0 = time.perf_counter()
+            self.assertEqual(main.Dictation._second_text_of(self.d, take, before_typing)(), "")
+            return time.perf_counter() - t0
+        self.d.second_opinion = SimpleNamespace(grace_s=0.3)
+        take.released_at, take.heard_at = now - 60, now  # (a minute of Whisper on the processor)
+        self.assertAlmostEqual(waited(True), 0.3, delta=0.15)
+        take.released_at, take.heard_at = now, now - 5
+        self.assertLess(waited(True), 0.2)  # its time is over
+        self.d.second_opinion = SimpleNamespace()  # one that doesn't say: 3 s
+        take.heard_at = time.perf_counter() - 2.8
+        self.assertAlmostEqual(waited(True), 0.2, delta=0.15)
+        take.released_at = time.perf_counter() - main.CHECK_SECOND_WAIT_S + 0.2
+        self.assertAlmostEqual(waited(False), 0.2, delta=0.15)
+        take.second[0].set_result("Je to tady.")
+        self.assertEqual(main.Dictation._second_text_of(self.d, take, True)(), "Je to tady.")
+
+    def test_without_the_second_recognizers_text_claude_is_still_asked(self):
+        take = self.dictate("Pouští to na git.", "Pushni to na git.", second="")
+        checker = take.checker
+        Threads.run_all()
+        self.assertEqual(checker.asked[:2], ("Pouští to na git.", ""))
+        self.assertEqual(self.field.text, "Pushni to na git. ")
+
+    def test_one_log_line_with_the_times(self):
+        take = main.Take("")
+        take.target, take.text, take.checker, take.seconds = WINDOW, "Pouští to.", FakeChecker("Pushni to."), 2.5
+        now = time.perf_counter()
+        take.let_go_at, take.released_at, take.heard_at = now - 1.35, now - 1.1, now - 0.5
+        self.d.pending = 1
+        with self.assertLogs(main.log, "INFO") as logs:
+            self.d._dictated(take)
+            Threads.run_all()
+        lines = [r.getMessage() for r in logs.records if "v okně" in r.getMessage()]
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], r"^Diktát je v okně 1\.[34]\d s po puštění klávesy \(Whisper 0\.60 s, čekání na Canary "
+                                   r"0\.\d\d s, na Clauda 0\.\d\d s; 2\.5 s zvuku\)$")
+        self.assertIsNone(learning._LINE_RE.match(f"2026-12-27 10:00:00,000 INFO orbit: {lines[0]}"))
+
+    def test_the_time_the_key_was_let_go(self):
+        timer = SimpleNamespace(on=False)
+        timer.isActive, timer.start = lambda: timer.on, lambda: setattr(timer, "on", True)
+        timer.stop = lambda: setattr(timer, "on", False)
+        take = main.Take("")
+        d = SimpleNamespace(take=take, recorder=SimpleNamespace(active=True), stop_timer=timer, button=MagicMock())
+        main.Dictation.stop_recording(d)
+        self.assertAlmostEqual(take.let_go_at, time.perf_counter(), delta=0.5)
+        main.Dictation.start_recording(d)  # pressed again within the tail: it goes on
+        self.assertEqual((take.let_go_at, timer.on), (0.0, False))
+
+
+    def failing(self, where, name, times=1):
+        """where.name raises that many times, then works again."""
+        real, left = getattr(where, name), [times]
+
+        def fail(*args, **more):
+            if left[0]:
+                left[0] -= 1
+                raise ValueError(name)
+            return real(*args, **more)
+        setattr(where, name, fail)
+        self.addCleanup(setattr, where, name, real)
+
+    def test_a_failure_anywhere_keeps_no_text_from_the_window(self):
+        """Whatever fails in the check before insertion: that text and the ones behind it still go in, in order, and
+        the button isn't left orange (a take that stayed prechecking held all the later ones for good)."""
+        for where, name in ((main.inserter, "app_name"), (main, "clean_text"), (check, "same_words"),
+                            (check, "changes"), (check, "summary"), (self.d, "_tell_fixed")):
+            with self.subTest(name), self.assertLogs(main.log, "ERROR"):
+                self.field.text = ""
+                self.d.trail.clear()
+                self.failing(where, name)
+                self.dictate("Pouští to na git.", "Pushni to na git.", second="Pušni to na git.")
+                self.dictate("A hotovo.", second="A hotovo.")
+                Threads.run_all()
+                self.assertRegex(self.field.text, r"^(Pouští|Pushni) to na git\. A hotovo\. $")
+                self.assertEqual((self.d.pending, self.d._held_takes), (0, []))
+
+    def test_a_text_that_may_be_in_the_window_unknown_ends_the_trail(self):
+        """Its own entry failed after it went in: "Smaž to" and later fixes count characters back from the cursor and
+        would take it for the text before it."""
+        self.dictate("A hotovo.", second="A hotovo.")
+        Threads.run_all()
+        self.assertTrue(self.d.trail.items)
+        self.failing(self.d, "_remember")
+        with self.assertLogs(main.log, "ERROR"):
+            self.dictate("Pouští to na git.", second="Pouští to na git.")
+            Threads.run_all()
+        self.assertEqual(self.field.text, "A hotovo. Pouští to na git. ")
+        self.assertEqual(self.d.trail.items, [])
+
+    def test_the_late_answer_never_comes_before_its_text(self):
+        """The answer a moment after the time is over, from another thread: the fix needs the text in the window."""
+        order = []
+        self.d.bridge.prechecked.emit = lambda take, result: order.append(("text", any(k.locked() for k in locks)))
+        self.d.bridge.checked.emit = lambda take, result: order.append(("fix", None))
+        locks = []
+        real = main.threading.Lock
+
+        def lock():
+            locks.append(real())
+            return locks[-1]
+
+        saved, main.PRECHECK_WAIT_S, Threads.nested_now = main.PRECHECK_WAIT_S, 0.01, False
+        self.addCleanup(setattr, main, "PRECHECK_WAIT_S", saved)
+        with mock.patch.object(main.threading, "Lock", lock):
+            self.dictate("Pouští to na git.", "Pushni to na git.")
+            Threads.run_all()
+        self.assertEqual(order, [("text", True), ("fix", None)])  # it's on its way before the answer may go
+
+
+class CheckEnds(unittest.TestCase):
+    """The check's Claude ends when nothing can ask it any more."""
+
+    def setUp(self):
+        self.closed = []
+        saved, check.close = check.close, lambda: self.closed.append(True)
+        self.addCleanup(setattr, check, "close", saved)
+
+    def test_switched_off(self):
+        d = SimpleNamespace(cfg={"check_transcripts": True, "second_opinion": False}, second_opinion=None)
+        main.Dictation._apply_check_setting(d)
+        self.assertEqual(self.closed, [])
+        d.cfg["check_transcripts"] = False
+        main.Dictation._apply_check_setting(d)
+        self.assertEqual(self.closed, [True])
+
+    def test_quitting_and_claude_gone(self):
+        main.Dictation.shutdown(MagicMock())
+        self.assertEqual(self.closed, [True])
+        d = MagicMock()
+        d.claude.connected, d._claude_was = False, True
+        main.Dictation._claude_changed(d, None)
+        self.assertEqual(self.closed, [True] * 2)
+
+
+class RenewServer(unittest.TestCase):
+    """Whisper pushed out of the graphics card's memory (WhisperServer "evicted"): started again without a bubble, only
+    when nobody needs it."""
+
+    def setUp(self):
+        self.timers, self.starts, self.notes = [], [], []
+        saved = main.QTimer.singleShot
+        main.QTimer.singleShot = lambda ms, fn: self.timers.append(fn)
+        self.addCleanup(setattr, main.QTimer, "singleShot", saved)
+        self.d = SimpleNamespace(server=SimpleNamespace(evicted=True, busy=0), server_state="ready", take=None, pending=0,
+                                 recorder=SimpleNamespace(active=False), _held_takes=[], _agent_state="idle",
+                                 _start_server=lambda: self.starts.append(True), refresh=lambda: None,
+                                 _notify=lambda *a, **k: self.notes.append(a))
+        self.d._renew_server = lambda: main.Dictation._renew_server(self.d)
+
+    def test_at_once_when_idle(self):
+        main.Dictation._server_event(self.d, "evicted", "")
+        self.assertEqual((self.starts, self.timers, self.notes), ([True], [], []))
+
+    def test_later_when_somebody_needs_it(self):
+        for where, name, value in ((self.d.recorder, "active", True), (self.d, "take", main.Take("")),
+                                   (self.d, "pending", 1), (self.d, "_held_takes", [main.Take("")]),
+                                   (self.d.server, "busy", 1), (self.d, "_agent_state", "transcribing")):
+            idle = getattr(where, name)
+            setattr(where, name, value)
+            main.Dictation._server_event(self.d, "evicted", "")
+            self.assertEqual((self.starts, len(self.timers)), ([], 1), name)
+            self.timers.pop()()  # still in use
+            self.assertEqual((self.starts, len(self.timers)), ([], 1), name)
+            setattr(where, name, idle)
+            self.timers.pop()()
+            self.assertEqual((self.starts, self.timers), ([True], []), name)
+            self.starts.clear()
+
+    def test_not_when_it_was_started_again_meanwhile(self):
+        self.d.pending = 1
+        self.d._renew_server()
+        self.d.pending, self.d.server.evicted = 0, False
+        self.timers.pop()()
+        self.d.server.evicted, self.d.server_state = True, "loading"
+        self.d._renew_server()
+        self.assertEqual((self.starts, self.timers), ([], []))
+
+
+class SecondRecognizer(unittest.TestCase):
+    """Dictation._apply_check_setting after an update from 1.3.0, which had another file of the same model."""
+
+    def test_the_new_model_is_downloaded_and_the_old_one_stays(self):
+        old = config.MODELS_DIR / "canary-1b-v2" / "encoder-model.onnx.data"
+        old.parent.mkdir(parents=True, exist_ok=True)
+        old.write_bytes(b"onnx")
+        self.addCleanup(shutil.rmtree, old.parent, True)
+        asked, opened = [], []
+        d = SimpleNamespace(cfg={"check_transcripts": True, "second_opinion": True}, second_opinion=None,
+                            downloads=SimpleNamespace(running=lambda key: key in asked, start=asked.append))
+        opinion = mock.Mock(side_effect=lambda: opened.append(1) or mock.Mock(grace_s=0.7))
+        with mock.patch.object(canary, "SecondOpinion", opinion), \
+                mock.patch.object(canary, "available", return_value=True):
+            main.Dictation._apply_check_setting(d)
+            main.Dictation._apply_check_setting(d)  # settings saved while it downloads
+            self.assertEqual((asked, d.second_opinion), (["canary-1b-v2-gguf"], None))  # Whisper's text alone
+            with mock.patch.object(downloads.Item, "present", lambda item: item.key == canary.KEY):
+                main.Dictation._apply_check_setting(d)  # downloaded
+        self.assertEqual(len(opened), 1)
+        d.second_opinion.start.assert_called_once_with()
+        self.assertEqual(old.read_bytes(), b"onnx")
 
 
 class ButtonWords(unittest.TestCase):

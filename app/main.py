@@ -70,8 +70,10 @@ REDICTATE_SIMILAR = 0.5  # ... when it's at least this alike (editing.similar): 
 CHECK_SECOND_WAIT_S = 10  # the check waits for the second recognizer's text this long after release, at most
 CHECK_SEND_WAIT_MS = 12_000  # "Odešli" with the check on: Enter waits for its fix, this long at most
 # The check before the text goes in (check_first): Claude's fix is waited for this long after the recognizers are
-# done; later the text goes in as Whisper wrote it and the fix follows in the window
-PRECHECK_WAIT_S = 8
+# done (its median is 0.8 s, one answer in ten takes over 1.9 s); later the text goes in as Whisper wrote it and the
+# fix follows in the window
+PRECHECK_WAIT_S = 4
+RENEW_RETRY_MS = 10_000  # Whisper's server should be started again, but is in use: another look after this
 
 
 class Take:
@@ -87,7 +89,12 @@ class Take:
         self.spoken = False  # at least one piece wasn't silence
         self.cancelled = False
         self.error: str | None = None
+        # time.perf_counter() on its way to the window, for the log (times): the key let go, the recording over (TAIL_MS
+        # later), Whisper's text ready; then how much longer the second recognizer took and how long Claude was waited for
+        self.let_go_at = 0.0
         self.released_at = 0.0
+        self.heard_at = 0.0
+        self.second_s = self.claude_s = 0.0
         self.target = 0  # the window in front when it ended: the text goes there only if it still is
         self.confirm_id: str | None = None  # for the agent: the "Mám to poslat?" already shown when it started
         self.warned_deaf = False  # "Mikrofon nic neslyší" said while recording (once: the user may be quiet)
@@ -118,6 +125,13 @@ class Take:
         self.late = False  # ... the check took too long: it went in as it was, the fix comes later (_checked)
         self.unchecked = ""  # ... fixed before it went in: Whisper's text
         self.second_text = ""  # the second recognizer's text, once known
+
+    def times(self) -> str:
+        """From the key's release until now, when the text is in the window, and where the time went (the rest of the
+        sum: the recording's last TAIL_MS and waiting behind a dictation that was still being checked)."""
+        return (f"{time.perf_counter() - (self.let_go_at or self.released_at):.2f} s po puštění klávesy (Whisper "
+                f"{self.heard_at - self.released_at:.2f} s, čekání na Canary {self.second_s:.2f} s, na Clauda "
+                f"{self.claude_s:.2f} s{', nestihl to' if self.late else ''}; {self.seconds:.1f} s zvuku)")
 
     def drop_rewriter(self) -> None:
         if self.rewriter:
@@ -306,6 +320,7 @@ class Dictation:
         # in a thread: ending the process waits for it (up to 3 s), the UI mustn't
         self.agent_idle_timer.timeout.connect(
             lambda: threading.Thread(target=self.agent.stop_if_idle, daemon=True).start())
+        self.agent_idle_timer.timeout.connect(check.close_idle)
         self.agent_idle_timer.start()
         self.button.agent_clicked.connect(self._agent_clicked)
         # the user's own tasks (notebook.py): every half hour the first active one is offered as a new session
@@ -504,6 +519,9 @@ class Dictation:
             return
         if self.server_state == "nomodel":  # a start for a model that's gone since: nothing of it matters
             return
+        if kind == "evicted":
+            self._renew_server()
+            return
         if kind == "restarting":
             self.server_state = "loading"
             if not self._restart_told:  # once: it may die again, the button shows it anyway
@@ -516,6 +534,19 @@ class Dictation:
             self.server_state = "error"
             self._notify(text, error=True, title="Rozpoznávání řeči")
         self.refresh()
+
+    def _renew_server(self):
+        """Part of Whisper's model was moved out of the graphics card's memory (WhisperServer.evicted): it's started
+        again (~2 s) once nobody needs it, without a bubble. A dictation begun meanwhile waits for it, as after any
+        start."""
+        if not self.server.evicted or self.server_state != "ready":  # started again meanwhile (another model, a crash)
+            return
+        if (self.recorder.active or self.take or self.pending or self._held_takes or self.server.busy
+                or self._agent_state == "transcribing"):
+            QTimer.singleShot(RENEW_RETRY_MS, self._renew_server)
+            return
+        log.info("Whisper spouštím znovu, ať má celý model v paměti grafiky")
+        self._start_server()
 
     def _tell_cpu(self):
         """Once per run: the transcription runs on the processor. Not when that's expected (no usable graphics card)
@@ -627,6 +658,7 @@ class Dictation:
             return
         self._claude_was = connected
         if not connected:
+            check.close()
             self.usage, self.usage_error = None, None
             self.button.set_usage(None, None)
         self._apply_usage_setting()
@@ -702,6 +734,8 @@ class Dictation:
         if self.stop_timer.isActive():  # pressed again during the tail – just keep recording
             if self.take and self.take.agent == for_agent:
                 self.stop_timer.stop()
+                self.take.let_go_at = 0.0
+                self.button.let_go(False)
             return
         if self.recorder.active:
             return
@@ -802,6 +836,9 @@ class Dictation:
             return
         if self.recorder.active and not self.stop_timer.isActive():
             self.stop_timer.start()
+            if self.take:
+                self.take.let_go_at = time.perf_counter()
+            self.button.let_go()  # the ring settles at once: the key's release is seen before the mic closes
 
     def cancel_recording(self):
         """The mic button was dragged: it only ever starts dictation, so the agent's recording goes on."""
@@ -882,7 +919,7 @@ class Dictation:
             take.spoken = True
             heard = trim_tail(audio, self.recorder.noise) if last else audio
             self._submit(self._transcribe_piece, take, heard)
-            if take.checker and self.second_opinion:  # Canary on the processor while Whisper is on the graphics card
+            if take.checker and self.second_opinion:  # Canary at the same time, in its own process
                 take.second.append(self.second_executor.submit(self.second_opinion.transcribe, heard))
 
     def _finish_recording(self):
@@ -926,9 +963,9 @@ class Dictation:
         if take.edit:  # what's selected is read while Whisper transcribes the instruction
             self._edit_pending += 1
             self._probe_selection(take)
-        self.refresh()
         self._submit(self._finish_take, take, list(self.cfg["replacements"]), self.cfg["voice_commands"],
                      self.cfg["keep_recordings"], self.cfg["learn_vocabulary"])
+        self.refresh()  # after it's on its way: nothing the button shows may cost the dictation
 
     def _tell_silence(self, for_agent: bool, still_recording: bool = False):
         """A recording long enough to be meant had nothing in it: say why, or it looks like Orbit ignored it (it
@@ -983,6 +1020,7 @@ class Dictation:
                 self.bridge.transcribe_failed.emit(take.error, take)
                 return
             text, key = apply_replacements(" ".join(take.texts), replacements), ""
+            take.heard_at = time.perf_counter()
             if not take.agent:
                 # a whole dictation that's a command ("Smaž to"); in edit mode "Nahraď X za Y" too
                 take.command = editing.command(text, edit=True) if take.edit else \
@@ -1037,7 +1075,11 @@ class Dictation:
         Claude; what's dictated meanwhile waits behind it, so everything goes in in the order it was said."""
         if self._wants_precheck(take):
             self._held_takes.append(take)
-            self._precheck(take)
+            try:
+                self._precheck(take)
+            except Exception:  # it goes in unchecked: left prechecking, it would hold itself and all after it for good
+                log.exception("Kontrola přepisu před vložením nezačala")
+                self._prechecked(take, {"error": ""})
         elif self._held_takes:
             self._held_takes.append(take)
         else:
@@ -1061,16 +1103,23 @@ class Dictation:
 
     def _insert_text(self, text, key, target=0, take: Take | None = None):
         self.pending -= 1
-        self.refresh()
-        self._put_text(text, key, target, take)
+        landed = False
+        try:  # the text first: nothing the button shows may hold it up or cost it (or those waiting behind it)
+            landed = self._put_text(text, key, target, take)
+        finally:
+            try:
+                self._landed = landed  # (refresh lets the button say so)
+                self.refresh()
+            except Exception:
+                log.exception("Tlačítko se nepodařilo překreslit")
 
-    def _put_text(self, text, key, target=0, take: Take | None = None, entry: history.Entry | None = None):
+    def _put_text(self, text, key, target=0, take: Take | None = None, entry: history.Entry | None = None) -> bool:
         """Into the window that was in front when the recording ended, only if it still is (no text, and above all
         no Enter, for another chat or terminal). Otherwise, and where Windows won't let Orbit type (a window running
         as administrator), the text goes to the clipboard. A dictation (take) gets its history entry; text from the
-        history (entry) keeps its own. What was typed goes on the trail, for "Smaž to"."""
+        history (entry) keeps its own. What was typed goes on the trail, for "Smaž to". True when text went in."""
         if not text and not key:
-            return
+            return False
         spoken = text
         if text and self.cfg["trailing_space"] and not text.endswith("\n") and key != "send":
             text += " "
@@ -1098,15 +1147,17 @@ class Dictation:
                                  on_click=(lambda: self._insert_entry(entry_id)) if entry_id else None)
                 elif key:
                     self._notify(f"{problem}, povel jsem neprovedl.", title="Diktování")
-                return
+                return False
             if text and not self.inserter.insert(text, self.cfg["insert_mode"]):
                 if take is not None:
                     take.drop_checker()
                 self._remember(spoken, take, history.CLIPBOARD, window, key)
                 self._notify("Windows nevzal všechny klávesy, text máš pro jistotu ve schránce (Ctrl+V).",
                              title="Diktování")
-                return  # no Enter after a text that may not be there
+                return False  # no Enter after a text that may not be there
             typed = bool(text)
+            if take is not None and typed:
+                log.info("Diktát je v okně %s", take.times())
             # "Odešli" with the check on: Enter once the check's fix is in (_release_key), so the fixed text is sent
             hold = key == "send" and typed and take is not None and (take.checker is not None or take.late)
             if key and not hold:
@@ -1136,6 +1187,7 @@ class Dictation:
             take.drop_checker()
         if text:
             self._maybe_learn()
+        return typed
 
     def _press(self, key: str, after_text: str = ""):
         said = "Odešli" if key == "send" else "Stop"
@@ -1582,7 +1634,9 @@ class Dictation:
 
     def _apply_check_setting(self):
         """The second recognizer runs (its own process, the model loaded) while the check is on and wants it; a model
-        not downloaded yet is downloaded first."""
+        not downloaded yet is downloaded first. Switched off, the check's Claude ends too."""
+        if not self.cfg["check_transcripts"]:
+            check.close()
         want = self.cfg["check_transcripts"] and self.cfg["second_opinion"] and canary.available()
         if want and not canary.downloaded():
             if not self.downloads.running(canary.KEY):
@@ -1596,8 +1650,8 @@ class Dictation:
             self.second_opinion = None
 
     def _start_check(self, take: Take):
-        """The check's Claude starts while the user talks (its start-up then costs nothing); dropped again when the
-        dictation turns out to be a command, an instruction or nothing."""
+        """The check's Claude, if none waits already, starts while the user talks (its start-up then costs nothing);
+        not asked when the dictation turns out to be a command, an instruction or nothing."""
         if take.agent or take.edit or not self.cfg["check_transcripts"] or not self.claude.connected:
             return
         take.checker = check.Checker(self.cfg["name"], self.cfg["about"], self.cfg["vocabulary"])
@@ -1635,18 +1689,20 @@ class Dictation:
                                             "seconds": time.perf_counter() - t0})
         threading.Thread(target=run, daemon=True).start()  # a daemon: quitting Orbit mustn't wait for Claude
 
-    def _second_text_of(self, take: Take):
+    def _second_text_of(self, take: Take, before_typing: bool = False):
         """A function giving (blocking, in a worker thread) the second recognizer's text of the take as Whisper's
-        is made of its own: "" when there's none, a piece is missing or it takes too long."""
-        futures, released = list(take.second), take.released_at
+        is made of its own: "" when there's none, a piece is missing or it takes too long. before_typing: the user
+        waits for the text, so only a moment more than Whisper took (canary.SecondOpinion.grace_s)."""
+        futures, until = list(take.second), take.released_at + CHECK_SECOND_WAIT_S
+        if before_typing:
+            until = take.heard_at + getattr(self.second_opinion, "grace_s", 3.0)
         replacements, commands = list(self.cfg["replacements"]), self.cfg["voice_commands"]
 
         def wait() -> str:
             if not futures:
                 return ""
             try:
-                texts = [f.result(timeout=max(0.1, CHECK_SECOND_WAIT_S - (time.perf_counter() - released)))
-                         for f in futures]
+                texts = [f.result(timeout=max(0.05, until - time.perf_counter())) for f in futures]
             except Exception as e:  # took too long, or cancelled
                 log.info("Kontrola přepisu bez druhého rozpoznávače (%s)", type(e).__name__)
                 return ""
@@ -1673,11 +1729,12 @@ class Dictation:
         window = take.target if take.target and take.target != -1 else inserter.foreground()
         top, _ = self.trail.check(window, inserter.same_window)
         before, app, text = top.text if top else "", inserter.app_name(window), take.text
-        second_text, checker = self._second_text_of(take), take.checker
+        second_text, checker = self._second_text_of(take, before_typing=True), take.checker
 
         def run():
+            t0 = time.perf_counter()
             second = second_text()
-            take.second_text = second
+            take.second_text, take.second_s = second, time.perf_counter() - t0
             if second and check.same_words(text, second):
                 self.bridge.prechecked.emit(take, {"agree": True})
                 return
@@ -1698,14 +1755,22 @@ class Dictation:
                     late = box.get("late")
                 if late:  # it went in as Whisper wrote it meanwhile: the fix goes into the window now
                     self.bridge.checked.emit(take, answer)
+            t0 = time.perf_counter()
             threading.Thread(target=ask, daemon=True).start()
             done.wait(PRECHECK_WAIT_S)
+            take.claude_s = time.perf_counter() - t0
             with lock:
                 if not done.is_set():
                     box["late"] = True
-                result = dict(box)
-            self.bridge.prechecked.emit(take, result)
-        threading.Thread(target=run, daemon=True).start()  # a daemon: quitting Orbit mustn't wait for Claude
+                self.bridge.prechecked.emit(take, dict(box))  # (under the lock: a late fix is sent after its text)
+
+        def safely():
+            try:
+                run()
+            except Exception as e:  # without an answer this text would wait for good, and all after it
+                log.exception("Kontrola přepisu před vložením selhala")
+                self.bridge.prechecked.emit(take, {"error": str(e)})
+        threading.Thread(target=safely, daemon=True).start()  # a daemon: quitting Orbit mustn't wait for Claude
 
     def _asking(self, take: Take):
         if take.prechecking:
@@ -1714,29 +1779,37 @@ class Dictation:
 
     def _prechecked(self, take: Take, result: dict):
         take.prechecking = take.asking = False
-        if result.get("agree"):
-            log.info("Kontrola přepisu: Whisper i druhý rozpoznávač píšou totéž, vkládám hned")
-        else:
-            take.checker = None  # asked already: no second check after it goes in
-            if result.get("late"):
-                take.late = True
-                log.info("Kontrola přepisu nestihla %d s, vkládám text Whisperu, oprava přijde do okna", PRECHECK_WAIT_S)
-            elif "error" not in result:
-                fixed = result.get("fixed")
-                pairs = check.changes(take.text, fixed) if fixed else []
-                outcome = "odpověď zahozena (nebyla to oprava)" if not fixed else "beze změny" if not pairs else \
-                    f"{len(pairs)} změn" + (f" {pairs}" if self.cfg["learn_vocabulary"] else "")
-                log.info("Kontrola přepisu před vložením za %.1f s%s: %s", result.get("seconds", 0),
-                         " (s Canary)" if result.get("second") else "", outcome)
-                if pairs:
-                    take.unchecked, take.text = take.text, fixed
-        self._release_held()
-        self.refresh()
+        try:
+            if result.get("agree"):
+                log.info("Kontrola přepisu: Whisper i druhý rozpoznávač píšou totéž, vkládám hned")
+            else:
+                take.checker = None  # asked already: no second check after it goes in
+                if result.get("late"):
+                    take.late = True
+                    log.info("Kontrola přepisu nestihla %d s, vkládám text Whisperu, oprava přijde do okna",
+                             PRECHECK_WAIT_S)
+                elif "error" not in result:
+                    fixed = result.get("fixed")
+                    pairs = check.changes(take.text, fixed) if fixed else []
+                    outcome = "odpověď zahozena (nebyla to oprava)" if not fixed else "beze změny" if not pairs else \
+                        f"{len(pairs)} změn" + (f" {pairs}" if self.cfg["learn_vocabulary"] else "")
+                    log.info("Kontrola přepisu před vložením za %.1f s%s: %s", result.get("seconds", 0),
+                             " (s Canary)" if result.get("second") else "", outcome)
+                    if pairs:
+                        take.unchecked, take.text = take.text, fixed
+        finally:
+            self._release_held()
+            self.refresh()
 
     def _release_held(self):
         """What waited for the check goes into the window, in order, up to the first one still being checked."""
         while self._held_takes and not self._held_takes[0].prechecking:
-            self._deliver(self._held_takes.pop(0))
+            take = self._held_takes.pop(0)
+            try:
+                self._deliver(take)
+            except Exception:  # (what's behind it still goes in)
+                log.exception("Diktát se nepodařilo dokončit")
+                self.trail.clear()  # it may be in the window without us knowing: nothing gets deleted or fixed over it
 
     def _tell_fixed(self, take: Take, entry):
         """A quiet bubble for a text the check fixed before it went in: what changed, and a click takes it back."""
@@ -1763,7 +1836,7 @@ class Dictation:
             outcome = f"{len(pairs)} změn" + (f" {pairs}" if self.cfg["learn_vocabulary"] else "")
         log.info("Kontrola přepisu za %.1f s%s: %s", result["seconds"], " (s Canary)" if result["second"] else "",
                  outcome)
-        if not pairs:  # nothing to fix, an answer that wasn't a fix (check.accept), or punctuation only
+        if not pairs:  # nothing to fix, an answer that wasn't a list of fixes, or punctuation only
             self._release_key(take)
             return
         shown = check.summary(pairs)
@@ -3307,6 +3380,9 @@ class Dictation:
         self.button.set_state(state, pencil)
         self.button.set_button_tip(tip)
         self.button.set_status(status)
+        if getattr(self, "_landed", False):  # a dictation's text has just gone into the window (_insert_text)
+            self._landed = False
+            self.button.landed()
         self.button.set_agent_state("listening" if self.recorder.live and for_agent else self._agent_state)
         tray_tip = f"Orbit – {tip}"
         if self.cfg["show_usage"] and self.usage and self.usage.limits:
@@ -3328,8 +3404,15 @@ class Dictation:
             icon = QSystemTrayIcon.Warning if kind == "error" else QSystemTrayIcon.Information
             self.tray.showMessage(title, msg, icon, 6000)
             return
-        if self.bubble:
-            self.bubble.dismiss()
+        # the new one opens out of the one before it, or out of the words next to the circles
+        old, out_of = self.bubble, None
+        try:
+            if self.button.isVisible():
+                out_of = old.handover() if old else self.button.status_handover()
+        except Exception:  # (it just comes the way it did without)
+            log.exception("Bublina se nemá z čeho otevřít")
+        if old and out_of is None:
+            old.dismiss()
         bubble = self.bubble = Bubble(kind, title, msg, note)
         if on_click:
             bubble.clicked.connect(on_click)
@@ -3341,7 +3424,7 @@ class Dictation:
         if self.button.isVisible():
             self.button.set_held(True)
             self.button.wake()
-            bubble.show_near(*self.button.bubble_anchor())
+            bubble.show_near(*self.button.bubble_anchor(), out_of)
         else:
             bubble.show_near(None)
         if not self.cfg["muted"] and not quiet:
@@ -3752,6 +3835,7 @@ class Dictation:
         self.second_executor.shutdown(wait=False, cancel_futures=True)
         if self.second_opinion:
             self.second_opinion.close()
+        check.close()
         self.ptt.stop()
         if self.agent_ptt:
             self.agent_ptt.stop()

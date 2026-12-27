@@ -26,7 +26,7 @@ Napoprvé je potřeba internet. Vše stažené se ukládá do `build\cache` (MSY
 instalátor Inno Setupu) a `build\tools` (Inno Setup). Obojí je v `.gitignore`. Do systému se nic neinstaluje.
 MSYS2 je jen rozbalený archiv a Inno Setup se nainstaluje tiše v režimu „portable“ do `build\tools`, bez
 odinstalátoru a bez zápisu do registru. Každé stažení má ve skriptu pevný SHA256 a skript ho ověřuje. Wheely
-z PyPI hlídá zámek `BUNDLE_LOCK` v `build_installer.py`: všech 21 balíčků (i nepřímé závislosti jako urllib3,
+z PyPI hlídá zámek `BUNDLE_LOCK` v `build_installer.py`: všech 23 balíčků (i nepřímé závislosti jako urllib3,
 certifi, protobuf) s verzí a SHA256, pip je instaluje s `--require-hashes --no-deps`.
 
 Sestavení instalátoru trvá asi 2 minuty, když má pip balíčky v cache (poprvé se stahuje asi 300 MB wheelů).
@@ -34,6 +34,8 @@ Sestavení instalátoru trvá asi 2 minuty, když má pip balíčky v cache (pop
 
 **Výsledek (verze 1.0.0, s `whisper-next`):** instalátor **82 MB**, po instalaci 294 MB. Z toho runtime je 210 MB
 (PySide6 46 MB, numpy 39 MB, onnxruntime 46 MB, Piper 45 MB) a whisper 76 MB. Bez Piperu má instalace 198 MB.
+S transcribe.cpp (55 MB, druhý rozpoznávač na grafice, od 27. 12.) má instalátor 88 MB a instalace 352 MB, bez Piperu
+256 MB.
 Modely (1,6–3,1 GB) si Orbit stáhne sám.
 
 ## Co sestavení udělá
@@ -72,8 +74,9 @@ Modely (1,6–3,1 GB) si Orbit stáhne sám.
    - S Piperem a staženým hlasem (`models\piper` checkoutu, jinak `%LOCALAPPDATA%\Orbit\models\piper`) zkusí
      předčítání z balíčku ve složce `Jiří Nový` (junction, hlas zkopírovaný do tempu, text „.“, nic není slyšet):
      espeak-ng v 1.0.0 cestu s diakritikou neotevřel a ukončil proces. Bez hlasu se kontrola přeskočí.
-   - Naimportuje `onnx_asr` a s onnxruntime (jen build s Piperem) spustí jeho přípravu zvuku pro druhý
-     rozpoznávač Canary (kontrola přepisu, `app\canary.py`). Model Canary (4 GB) se stahuje až na přání.
+   - Načte transcribe.cpp (`transcribe_cpp`, druhý rozpoznávač Canary pro kontrolu přepisu, `app\canary.py`)
+     z knihoven v balíčku a vypíše, na čem může běžet: grafika s Vulkanem, procesor. Je i v buildu bez Piperu. Model
+     Canary (1,1 GB) se stahuje až na přání.
    - Co kontrola v balíčku vytvoří, se zase smaže.
 8. Volitelně podepíše whisper-server a jeho DLL (viz níže) a zavolá Inno Setup s `installer\orbit.iss`.
 
@@ -166,7 +169,7 @@ O složce rozhoduje `app\paths.py`:
 3. jinak `%LOCALAPPDATA%\Orbit`, což je normální případ instalace.
 
 Uvnitř je `config.json`, `orbit.log`, `recordings\`, `models\` (modely Whisperu a hlasy Piperu, stahují se při
-prvním spuštění; `canary-1b-v2\`, když si uživatel zapne druhý rozpoznávač), `sessions\` a `cache\`. Složka
+prvním spuštění; `canary-1b-v2-gguf\`, když si uživatel zapne druhý rozpoznávač), `sessions\` a `cache\`. Složka
 programu (`%LOCALAPPDATA%\Programs\Orbit`) se za běhu nemění, kromě bajtkódu Pythonu, který odinstalace smaže.
 
 ## Licence

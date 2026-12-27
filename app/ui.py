@@ -5,13 +5,14 @@ from pathlib import Path
 
 from PySide6.QtCore import (QEasingCurve, QEvent, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, QSize,
                             QStandardPaths, Qt, QTimer, QUrl, Signal)
-from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetricsF, QGuiApplication, QIcon,
+from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetricsF, QGuiApplication, QIcon, QImage,
                            QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QRadialGradient, QRegion, QTextLayout)
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QToolTip,
                                QVBoxLayout, QWidget)
 
-from . import canary, claude_setup, colors, config, downloads, foldfx, history, hotkey, models, theme, vocab, voice
+from . import (canary, claude_setup, colors, config, downloads, foldfx, history, hotkey, models, motion, theme, vocab,
+               voice)
 from .claude_usage import Usage, clock, countdown, forecast_text, reset_text
 from .config import MODEL_LABELS
 from .sessions import STATE_LABELS, Session
@@ -69,17 +70,31 @@ def _screwdriver(p: QPainter, center: QPointF, angle: float) -> None:
     p.restore()
 
 
-def paint_mic(p: QPainter, rect: QRectF, state: str, editing: bool = False) -> None:
-    """editing: a pencil instead of the microphone (still red while it listens: that's the privacy signal)."""
+def mic_colors(state: str) -> tuple[QColor, QColor]:
+    """The circle's colour and its glyph's."""
     bg, fg = COLORS[state]
+    return theme.tint(bg) if state in ("idle", "loading") else QColor(bg), QColor(fg)
+
+
+def paint_mic(p: QPainter, rect: QRectF, state: str, editing: bool = False, look=None, pencil: float | None = None
+              ) -> None:
+    """editing: a pencil instead of the microphone (still red while it listens: that's the privacy signal). look:
+    (circle's, glyph's) colours on their way between two states, pencil: how far the glyph has turned into the
+    pencil (0-1)."""
+    bg, fg = look or mic_colors(state)
     p.setPen(QPen(QColor(0, 0, 0, 60), max(1.0, rect.width() / 40)))
-    p.setBrush(theme.tint(bg) if state in ("idle", "loading") else QColor(bg))
+    p.setBrush(bg)
     p.drawEllipse(rect)
-    font = QFont(theme.icon_font())
-    font.setPixelSize(int(rect.height() * (0.42 if editing else 0.46)))
-    p.setFont(font)
-    p.setPen(QColor(fg))
-    p.drawText(rect, Qt.AlignCenter, EDIT_GLYPH if editing else MIC_GLYPH)
+    pencil = float(editing) if pencil is None else pencil
+    for glyph, size, share in ((MIC_GLYPH, 0.46, 1 - pencil), (EDIT_GLYPH, 0.42, pencil)):
+        if share > 0.01:
+            font = QFont(theme.icon_font())
+            font.setPixelSize(int(rect.height() * size))
+            p.setFont(font)
+            ink = QColor(fg)
+            ink.setAlphaF(ink.alphaF() * share)
+            p.setPen(ink)
+            p.drawText(rect, Qt.AlignCenter, glyph)
 
 
 def color_icon(hex_: str, size: int = 16) -> QIcon:
@@ -326,8 +341,11 @@ class FloatingButton(QWidget):
         "failed": ("nepovedlo se", "#E5484D"), "cancelled": ("zrušeno", None), "changed": ("upravuje", None),
         "expired": ("nepotvrzeno", None), "held": ("čeká na schválení v relaci", "#F5A524")}
     STALE_AFTER_S = 600
+    ROOM, ROOM_MAX = 54, 260  # spare room in the window (three rows), and when it's too much
     IDLE_FADE_MS = 3000  # nothing happening for this long -> almost fully transparent (set_fade_after: the setting)
     FADED_OPACITY = 0.3
+    LISTENS_OPACITY = 0.8  # at least this much of it the moment the microphone opens, the rest eases in
+    WORK_MS = 50  # a frame of the working sessions' screwdrivers; faded, every other (they turn for hours)
 
     def __init__(self, level_source):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
@@ -342,6 +360,14 @@ class FloatingButton(QWidget):
         self._state = "loading"
         self._editing = False  # the dictation is an instruction for editing text: a pencil instead of the mic
         self._phase = 0.0
+        # the mic between two states (motion): its colours, the red level ring, the busy arc (a whole ring that
+        # gathers into the arc, and closes again when it's done), microphone or pencil
+        self._disc, self._ink = motion.Fade(), motion.Fade()
+        self._icon = motion.Fade()  # and the folded icon's own colour
+        self._ring, self._arc = motion.Spring(0.0, 0.26), motion.Spring(1.0, 0.34)
+        self._pencil = motion.Spring(0.0, motion.SOFT)
+        self._arc_state = "loading"  # whose colour the arc has while it fades out
+        self._letting_go = False  # the key is up, the mic still open for the last word: the ring settles already
         self._button_tip = ""
         self._press_global: QPoint | None = None
         self._press_pos = QPoint()
@@ -366,6 +392,18 @@ class FloatingButton(QWidget):
         self._version_hover = False  # the mouse is over its button
         self._collapsed = False  # folded into Orbit's icon (set_collapsed)
         self._collapse_hover = False  # the mouse is over the fold button
+        self._hot = ""  # what's under the mouse (_zones), and the light on it coming and going
+        self._glow: dict[str, motion.Spring] = {}
+        # the panel as it's on the screen (its picture, its bands), a change of it on the way (motion.PanelMorph) and
+        # the window's spare room on the far side (_relayout)
+        self._layer: QImage | None = None
+        self._layer_parts: dict = {}
+        self._layer_y = 0  # the circles' top in it
+        self._ready: QImage | None = None  # painted before the window changed its size (_relayout)
+        self._layer_align = ("", False)
+        self._layer_listens = False  # the agent's chip is red in it
+        self._morph: motion.PanelMorph | None = None
+        self._slack = 0
         self._fx: foldfx.FoldFx | None = None  # the fold animation playing over it
         self._fx_hidden = False  # meanwhile it shows nothing (the animation shows it)
         self._status = StatusChip()  # what it's busy with, in words next to the circles (set_status)
@@ -392,14 +430,12 @@ class FloatingButton(QWidget):
         self._panel = QRectF()
         self._relayout(keep_button_in_place=False)
 
-        self._timer = QTimer(self, interval=33)
-        self._timer.timeout.connect(self._tick)
-        self._timer.start()
+        self._timer = motion.Ticker(self._tick, self._settle)  # every frame while something moves, none when idle
         # the screwdrivers of working sessions turn: only their small squares are repainted (paintEvent), the whole
         # panel would cost ~20 ms a frame
         self._work_phase = 0.0
         self._work_icons: list[QRectF] = []  # where they were painted last
-        self._work_timer = QTimer(self, interval=80)
+        self._work_timer = QTimer(self, interval=self.WORK_MS, timerType=Qt.PreciseTimer)
         self._work_timer.timeout.connect(self._work_tick)
         # the speaker's waves while Orbit reads: only the speaker's square is repainted (paintEvent)
         self._wave_timer = QTimer(self, interval=320)
@@ -455,10 +491,45 @@ class FloatingButton(QWidget):
 
     def _relayout(self, keep_button_in_place: bool = True) -> None:
         anchor = self.button_pos()
-        self.setFixedSize(self._layout())
-        if keep_button_in_place:
-            self.move(anchor - self._btn_off)
+        soft = self._moves() and self._layer is not None and self._has_panel and not self._collapsed
+        if self._morph:  # changed again on the way: on from what's on the screen
+            self._freeze_morph()
+        before, self._slack = self.height(), 0
+        size = self._layout()
+        if soft:
+            # rows come and go inside the window's spare room: moving it would show the old picture out of place (and
+            # the circles with it) until the new one is there. Clicks go through the room, it's transparent.
+            spare = before - size.height()
+            self._slack = min(spare if 0 <= spare <= self.ROOM_MAX else self.ROOM, self._room(anchor, size))
+            size = self._layout()
+        else:
+            self._layer = None
+        if not keep_button_in_place:
+            self.setFixedSize(size)
+        elif self.geometry() != (place := QRect(anchor - self._btn_off, size)):
+            # one step (a resize and then a move would show the old picture shifted in between), painted at once from a
+            # picture made before (its text takes ~5 ms, longer than a frame of the monitor)
+            if self.isVisible() and self._has_panel and not self._collapsed:
+                try:
+                    self._ready = self._panel_picture(size)
+                except Exception:  # (paintEvent paints it again then and says what's wrong)
+                    self._ready = None
+            self.setMinimumSize(0, 0)
+            self.setMaximumSize(16777215, 16777215)
+            self.setGeometry(place)
+            self.setFixedSize(size)
+            if self.isVisible():
+                self.repaint()
+            self._ready = None
         self.update()
+
+    def _room(self, anchor: QPoint, size: QSize) -> int:
+        """How much spare room fits between the window (of this size, without any) and the edge of the screen: most
+        of it on another monitor, Windows would give it that one's scaling."""
+        screen = QGuiApplication.screenAt(anchor + QPoint(self._side // 2, self._side // 2)) or \
+            QGuiApplication.primaryScreen()
+        geo, top = screen.geometry(), anchor.y() - self._btn_off.y()
+        return max(0, geo.bottom() + 1 - top - size.height() if self._below else top - geo.top())
 
     def _layout(self) -> QSize:
         """Where the panel and the circles go in the window (self._panel, self._btn_off) and the window's size, for
@@ -483,11 +554,12 @@ class FloatingButton(QWidget):
             px = 4
             w = px + self.PANEL_W
             bx = slot
-        # dots on the far side, the version between the panel and the circles
-        by, py = (0, side + vh) if self._below else (self.STRIP_H + ph + vh, self.STRIP_H)
+        # dots on the far side (and the spare room there), the version between the panel and the circles
+        slack = self._slack
+        by, py = (0, side + vh) if self._below else (slack + self.STRIP_H + ph + vh, slack + self.STRIP_H)
         self._btn_off = QPoint(bx, by)
         self._panel = QRectF(px, py, self.PANEL_W, ph)
-        return QSize(w, self.STRIP_H + ph + vh + side)
+        return QSize(w, slack + self.STRIP_H + ph + vh + side)
 
     def button_pos(self) -> QPoint:
         return self.pos() + self._btn_off
@@ -676,6 +748,74 @@ class FloatingButton(QWidget):
             self._version_hover = on
             self.update(self._version_layout()[0].toAlignedRect().adjusted(-1, -1, 1, 1))
 
+    # -- the light under the mouse ----------------------------------------------------------
+
+    def _chips(self) -> list[tuple[str, QPointF | None]]:
+        return [("notes", self._notes_center()), ("dictations", self._dictations_center()),
+                ("phone", self._phone_center()), ("new", self._new_center()), ("history", self._history_center()),
+                ("agent", self._agent_center()), ("fold", self._fold_center())]
+
+    def _at(self, pos: QPointF) -> QPointF:
+        """pos of the mouse as the settled panel has it: while a change of the panel is on the way, a click, a tooltip
+        and the light go by what's painted under the mouse, not by what's going to be there."""
+        point = pos.toPoint()
+        if not self._morph or self._collapsed or self._mic_area().contains(point) or \
+                self._speaker_area().contains(point):  # (the circles never move)
+            return pos
+        y = self._morph.rest(pos.y())
+        return QPointF(pos.x(), y) if y is not None else QPointF(-1, -1)  # (what's fading out isn't there any more)
+
+    def _zone_at(self, pos: QPointF) -> str:
+        """What a click at pos would hit, of what lights up: a chip, a colour dot, a session's row, the speaker, the
+        version's button."""
+        if self._collapsed:
+            return ""
+        if self._on_speaker(pos):
+            return "speaker"
+        if not self._has_panel:
+            return ""
+        for name, c in self._chips():
+            if c is not None and math.hypot(pos.x() - c.x(), pos.y() - c.y()) <= self.AGENT_D / 2 + 2:
+                return name
+        if dot := self._dot_at(pos):
+            return f"dot:{dot}"
+        if session := self._session_at(pos):
+            return f"row:{session.id}"
+        return "version" if self._on_version_button(pos) else ""
+
+    def _zone_rect(self, zone: str) -> QRect:
+        """What a repaint of its light covers."""
+        kind, _, name = zone.partition(":")
+        if kind == "speaker":
+            return self._speaker_area()
+        if kind == "version":
+            return self._version_layout()[0].toAlignedRect().adjusted(-1, -1, 1, 1)
+        if kind == "row":
+            return next((r.toAlignedRect() for r, s in self._session_rows if s.id == name), QRect())
+        if kind == "dot":
+            c, r = dict(self._dots()).get(name), self.DOT_STEP / 2
+        else:
+            c, r = dict(self._chips()).get(kind), self.AGENT_D / 2 + 1
+        return QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r).toAlignedRect() if c is not None else QRect()
+
+    def _set_hot(self, zone: str) -> None:
+        if zone == self._hot:
+            return
+        for name, on in ((self._hot, False), (zone, True)):
+            if name:
+                light = self._glow.setdefault(name, motion.Spring(0.0, motion.HOVER_IN, 0.02))
+                light.to(float(on), self._moves(), motion.HOVER_IN if on else motion.HOVER_OUT)
+                if not on and not light.moving:
+                    del self._glow[name]
+                self.update(self._zone_rect(name))
+        self._hot = zone
+        self._sync_timer()
+
+    def _light(self, zone: str) -> float:
+        """How lit it is, 0-1."""
+        light = self._glow.get(zone)
+        return light.value if light else 0.0
+
     def _dictations_center(self) -> QPointF | None:
         """The dictation history's chip: right of the notebook's (no Claude needed)."""
         notes = self._notes_center()
@@ -697,10 +837,13 @@ class FloatingButton(QWidget):
         super().showEvent(event)
         _no_activate(self)
         self._place_status()
+        self._sync_timer()
 
     def hideEvent(self, event):
         self._end_fx()
-        self._status.say("")
+        self._status.leave()
+        self._settle()
+        self._sync_timer()
         super().hideEvent(event)
 
     def moveEvent(self, event):
@@ -718,6 +861,18 @@ class FloatingButton(QWidget):
     def _place_status(self) -> None:
         self._status.say(self._status_text, self.bubble_anchor()[0] if self.isVisible() else None)
 
+    def landed(self) -> None:
+        """The text is in the window: the words turn into a check mark and go into the button. Nothing when they
+        weren't there (a quick transcription: the text itself says it, and a green flash on the button after every
+        such dictation would be noise next to the colours that mean something), when another one is still being
+        transcribed, or when the next one is already being said."""
+        if not self._status_text and self._state != "recording":
+            self._status.tick_off()
+
+    def status_handover(self) -> "Handover | None":
+        """The words as they're on the screen, for a bubble that opens out of them."""
+        return self._status.handover()
+
     def bubble_anchor(self) -> tuple[QRect, str | None]:
         """Both circles (speaker and mic) in screen coordinates, and where the panel is ('above', 'below' or None)."""
         c = self.mapToGlobal(self._button_center().toPoint())
@@ -729,22 +884,79 @@ class FloatingButton(QWidget):
         left = c.x() - r - self.DIAMETER - self.GAP
         return QRect(left, c.y() - r, c.x() + r - left, 2 * r), panel
 
+    def _moves(self) -> bool:
+        """Changes are animated: it's on the screen and Windows' animation effects are on."""
+        return self.isVisible() and foldfx.animations_on()
+
     def set_state(self, state: str, editing: bool = False) -> None:
         if state == "recording":
             self._end_fx()  # the mic open is seen at once (red), not after the fold animation
         if state != self._state or editing != self._editing:
-            self._state, self._editing = state, editing
-            self.update()
+            move = self._moves()
+            if state != self._state:
+                (disc, ink), icon = self._mic_look(), self._icon_look()
+                red = state == "recording"  # privacy: red from the first frame, only its last touch is soft
+                settle = motion.RED if red else motion.DONE if self._state == "busy" else motion.SOFT
+                for fade, now in ((self._disc, disc), (self._ink, ink), (self._icon, icon)):
+                    fade.begin(now, move, settle, motion.RED_HEAD if red else 0.0)
+                self._ring.to(float(red), move)
+                turns = state in ("busy", "loading")
+                self._arc.to(float(turns), move, 0.34 if turns else settle)
+                if turns:
+                    self._arc_state = state
+                if red:
+                    self._listens()
+            self._pencil.to(float(editing), move)
+            self._state, self._editing, self._letting_go = state, editing, False
+            self.update(self._mic_area())
             self._wake()
         self._sync_timer()
 
+    def let_go(self, up: bool = True) -> None:
+        """The key is up: the ring settles now, the red stays until the microphone closes (TAIL_MS later); up False:
+        pressed again before that, the recording goes on."""
+        self._letting_go = up and self._state == "recording"
+
+    def _listens(self) -> None:
+        """The microphone is open: that's seen at once, also on a faded button, and a check mark of the dictation
+        before doesn't stay next to the red."""
+        self._status.leave()
+        self._fade.stop()
+        self.setWindowOpacity(max(self.windowOpacity(), self.LISTENS_OPACITY))
+
+    def _settle(self) -> None:
+        """Everything that moves is where it was going (it's hidden, folded, or a frame failed)."""
+        for value in (self._disc.k, self._ink.k, self._icon.k, self._ring, self._arc, self._pencil):
+            value.to(value.target, move=False)
+        self._glow, self._hot = {}, ""
+        self._morph = self._layer = self._ready = None
+        self.update()
+
+    def _mic_look(self) -> tuple[QColor, QColor]:
+        """The mic circle's colour and its glyph's, as painted now."""
+        disc, ink = mic_colors(self._state)
+        return self._disc.mix(disc), self._ink.mix(ink)
+
+    def _icon_look(self) -> QColor:
+        """The folded icon's colour, as painted now: red while it listens (to a dictation or for the agent)."""
+        if self._state == "recording" or self._agent_state == "listening":
+            return self._icon.mix(QColor(COLORS["recording"][0]))
+        bg = QColor(COLORS["error"][0]) if self._state == "error" else theme.tint("#0B1020")
+        return self._icon.mix(bg.lighter(150) if self._hovered else bg)
+
+    def _mic_moving(self) -> bool:
+        return any(v.moving for v in (self._disc.k, self._ink.k, self._icon.k, self._ring, self._arc,
+                                      self._pencil)) or self._ring.value > 0
+
     def _sync_timer(self) -> None:
-        animate = self._state in ("recording", "busy", "loading") or self._agent_state != "idle"
+        animate = self.isVisible() and (
+            self._state in ("recording", "busy", "loading") or self._agent_state != "idle" or self._mic_moving() or
+            self._morph is not None or any(light.moving for light in self._glow.values()))
         if animate and not self._timer.isActive():
             self._timer.start()
         elif not animate and self._timer.isActive():
             self._timer.stop()
-            self.update()
+            self.update(self._mic_area())
 
     def set_button_tip(self, text: str) -> None:
         self._button_tip = text
@@ -792,6 +1004,8 @@ class FloatingButton(QWidget):
         animate = animate and self.isVisible() and foldfx.animations_on()
         anchor, shown = self.button_pos(), QRect(self.pos(), self.size())
         shot = self._snapshot(shown.size()) if animate and on else None  # folding: the panel as it is now
+        self._settle()
+        self._slack = 0
         self._collapsed = on
         self._session_rows, self._feed_rect, self._cta_rect = [], QRectF(), QRectF()  # nothing of the panel to hit
         self._speaker_hover = self._version_hover = self._collapse_hover = False
@@ -898,7 +1112,10 @@ class FloatingButton(QWidget):
         return -45 + 24 * math.sin(self._work_phase)
 
     def _work_tick(self) -> None:
-        self._work_phase = (self._work_phase + 0.55) % (2 * math.pi)
+        if self._morph:  # (while the panel changes they're part of its picture)
+            return
+        # as fast as it always was (0.55 every ~93 ms)
+        self._work_phase = (self._work_phase + 0.00592 * self._work_timer.interval()) % (2 * math.pi)
         if self._collapsed:
             return
         for rect in self._work_icons:
@@ -933,9 +1150,16 @@ class FloatingButton(QWidget):
             self.update()
 
     def set_agent_state(self, state: str) -> None:
-        if state == "listening":
-            self._end_fx()
         if state != self._agent_state:
+            icon, red = self._icon_look(), state == "listening"
+            if red or self._agent_state == "listening":
+                if self._morph:  # its chip is red, or not any more, at once: not after the panel's change
+                    self._freeze_morph()
+                self._icon.begin(icon, self._moves(), motion.RED if red else motion.SOFT,
+                                 motion.RED_HEAD if red else 0.0)
+            if red:
+                self._end_fx()
+                self._listens()
             self._resize_after(lambda: setattr(self, "_agent_state", state))
             self._wake()
             self._sync_timer()
@@ -997,11 +1221,49 @@ class FloatingButton(QWidget):
         age = (datetime.now(timezone.utc) - self._usage.fetched_at).total_seconds()
         return age > self.STALE_AFTER_S
 
-    def _tick(self):
-        self._phase = (self._phase + 0.12) % (2 * math.pi)
-        target = self._level_source() if self._state == "recording" or self._agent_state == "listening" else 0.0
-        self._level += (target - self._level) * 0.45
-        self.update()
+    def _tick(self, dt: float = motion.FRAME_MS / 1000):
+        """A frame: only what moves is repainted (the mic's square ~0.4 ms, the whole window ~6 ms)."""
+        self._phase = (self._phase + 2.7 * min(dt, motion.MAX_DT)) % (2 * math.pi)
+        listens = (self._state == "recording" and not self._letting_go) or self._agent_state == "listening"
+        target, level = self._level_source() if listens else 0.0, self._level
+        # up with the voice, down slowly: the ring breathes with the words and doesn't flicker with the blocks
+        self._level += (target - level) * (1 - math.exp(-dt / (0.045 if target > level else 0.16)))
+        moving = self._mic_moving()  # (before the step: where it ends is painted too)
+        for value in (self._disc, self._ink, self._icon, self._arc, self._pencil):
+            value.step(dt)
+        self._ring.step(dt, math.inf)  # (red too: motion.Fade)
+        if moving or self._state in ("recording", "busy", "loading"):
+            # (a loud ring reaches into the speaker's square; a frame later its trace there has to go)
+            self.update(self._mic_area() if self._collapsed or max(level, self._level) > 0.35 else
+                        QRegion(self._mic_area()) - QRegion(self._speaker_area()))
+        if self._agent_state != "idle":
+            if self._collapsed:
+                self.update()
+            elif (c := self._agent_center()) is not None:
+                self.update(QRectF(c.x() - 21, c.y() - 21, 42, 42).toAlignedRect() & self._strip_area())
+        for zone, light in list(self._glow.items()):
+            if light.step(dt):
+                self.update(self._zone_rect(zone))
+            if not light.moving and not light.value:
+                del self._glow[zone]
+        if self._morph:
+            if not self._morph.step(dt):
+                self._morph = None
+            self.update(self._panel_area())
+        self._sync_timer()
+
+    def _mic_area(self) -> QRect:
+        """The mic's square (what a repaint of the mic covers)."""
+        return QRect(self._btn_off, QSize(self._side, self._side))
+
+    def _strip_area(self) -> QRect:
+        """The band of chips and dots outside the panel."""
+        y = self._panel.bottom() if self._below else self._panel.top() - self.STRIP_H
+        return QRect(0, round(y), self.width(), self.STRIP_H)
+
+    def _panel_area(self) -> QRegion:
+        """Everything but the circles."""
+        return QRegion(self.rect()) - QRegion(self._mic_area()) - QRegion(self._speaker_area())
 
     # -- fading out when nothing happens ----------------------------------------------------
 
@@ -1031,12 +1293,15 @@ class FloatingButton(QWidget):
         if QApplication.activePopupWidget():  # our context menu is open
             self._fade_timer.start()
         elif self._can_fade() and self._press_global is None:
-            self._animate_opacity(self.FADED_OPACITY, 600)
+            self._animate_opacity(self.FADED_OPACITY, 900)
 
     def _animate_opacity(self, target: float, ms: int) -> None:
+        if (every := self.WORK_MS if target == 1.0 else 2 * self.WORK_MS) != self._work_timer.interval():
+            self._work_timer.setInterval(every)
         self._fade.stop()
         if abs(self.windowOpacity() - target) > 0.01:
             self._fade.setDuration(ms)
+            self._fade.setEasingCurve(QEasingCurve.OutCubic if target == 1.0 else QEasingCurve.InOutSine)
             self._fade.setStartValue(self.windowOpacity())
             self._fade.setEndValue(target)
             self._fade.start()
@@ -1052,6 +1317,7 @@ class FloatingButton(QWidget):
         self._hovered = False
         if self._collapsed:
             self.update()
+        self._set_hot("")
         self._set_speaker_hover(False)
         self._set_version_hover(False)
         self._set_collapse_hover(False)
@@ -1069,54 +1335,188 @@ class FloatingButton(QWidget):
             self._paint_icon(p)
             p.end()
             return
-        if self._work_icons and self._has_panel and self._only_work_icons(event.region()):
+        if self._work_icons and self._has_panel and not self._morph and self._only_work_icons(event.region()):
             self._paint_work_icons()
             return
-        if event.region().subtracted(QRegion(self._speaker_area())).isEmpty():
-            # just the speaker (its waves, the mouse over it, a click): nothing else is under its square, so it's
-            # cleared and painted alone, not the whole panel
-            p = QPainter(self)
-            p.setRenderHint(QPainter.Antialiasing)
-            p.setCompositionMode(QPainter.CompositionMode_Source)
-            p.fillRect(self._speaker_area(), Qt.transparent)
-            p.setCompositionMode(QPainter.CompositionMode_SourceOver)
-            self._paint_speaker(p)
-            p.end()
-            return
+        region = event.region()
+        circles = QRegion(self._mic_area()) + QRegion(self._speaker_area())
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        self._paint_whole(p)
+        try:  # (a painter left open by an error would keep the window from being painted ever again)
+            p.setRenderHint(QPainter.Antialiasing)
+            if not (round_part := region & circles).isEmpty():
+                # the circles alone (a frame of the ring or the arc, the speaker's waves, the mouse over it): nothing
+                # else is under their squares, so they're cleared and painted without the panel (and before it:
+                # whatever goes wrong in the panel, the red of an open microphone is there)
+                p.save()
+                p.setClipRegion(round_part)
+                p.setCompositionMode(QPainter.CompositionMode_Source)
+                p.fillRect(round_part.boundingRect(), Qt.transparent)
+                p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+                if round_part.intersects(self._mic_area()):
+                    self._paint_mic(p)
+                if round_part.intersects(self._speaker_area()):
+                    self._paint_speaker(p)
+                p.restore()
+            if self._has_panel and not (rest := region - circles).isEmpty():
+                p.setClipRegion(rest)
+                self._paint_panel_picture(p, rest)
+        finally:
+            p.end()
 
     def _paint_whole(self, p: QPainter) -> None:
         """Everything (not folded): the panel with its strip and the version, the mic, the speaker."""
-        self._work_icons = []
-        if self._has_panel:
-            self._paint_panel(p)
-            self._paint_dots(p)
-            self._paint_agent_chip(p)
-            self._paint_notes_chip(p)
-            self._paint_glyph_chip(p, self._dictations_center(), DICTATIONS_GLYPH, 14)
-            self._paint_history_chip(p)
-            self._paint_new_chip(p)
-            self._paint_phone_chip(p)
-            self._paint_fold_chip(p)
-            self._paint_version(p)
-        c = self._button_center()
-        r = self.DIAMETER / 2
-        if self._state == "recording":
-            ring = r + 2 + self._level * (self.MARGIN - 2)
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(229, 72, 77, 90))
-            p.drawEllipse(c, ring, ring)
-        paint_mic(p, QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r), self._state, self._editing)
-        if self._state in ("busy", "loading"):
-            pen = QPen(QColor(COLORS[self._state][1]), 3)
-            pen.setCapStyle(Qt.RoundCap)
-            p.setPen(pen)
-            p.setBrush(Qt.NoBrush)
-            arc = QRectF(c.x() - r + 4, c.y() - r + 4, 2 * r - 8, 2 * r - 8)
-            p.drawArc(arc, int(-math.degrees(self._phase) * 16 * 2), 90 * 16)
+        if self._morph:  # (folded in the middle of a change)
+            self._morph.paint(p, self._paint_card)
+        elif self._has_panel:
+            self._paint_panel_parts(p)
+        self._paint_mic(p)
         self._paint_speaker(p)
+
+    def _paint_panel_parts(self, p: QPainter, region: QRegion | None = None) -> None:
+        """The panel, its strip of chips and the version; region: only what's in it (None = all of it)."""
+        def wanted(zone: str) -> bool:
+            return region is None or region.intersects(self._zone_rect(zone))
+
+        if region is None or region.intersects(self._panel.toAlignedRect()):
+            self._paint_panel(p, region)
+        if region is None or any(region.intersects(self._zone_rect(f"dot:{name}")) for name, _ in self._dots()):
+            self._paint_dots(p)
+        for zone, paint in (("agent", self._paint_agent_chip), ("notes", self._paint_notes_chip),
+                            ("dictations", lambda p: self._paint_glyph_chip(p, self._dictations_center(),
+                                                                            DICTATIONS_GLYPH, 14, "dictations")),
+                            ("history", self._paint_history_chip), ("new", self._paint_new_chip),
+                            ("phone", self._paint_phone_chip), ("fold", self._paint_fold_chip),
+                            ("version", self._paint_version)):
+            if wanted(zone):
+                paint(p)
+
+    def _paint_panel_picture(self, p: QPainter, region: QRegion) -> None:
+        """The panel by way of its picture: what's repainted alone goes into the picture first, and when a repaint
+        of all of it comes out different from what's on the screen (a session's state, a new row, a limit, the theme),
+        the old picture turns into the new one (motion.PanelMorph) instead of jumping."""
+        ratio = self.devicePixelRatioF()
+        size = QSize(round(self.width() * ratio), round(self.height() * ratio))
+        layer = self._layer
+        if self._morph:
+            self._morph.paint(p, self._paint_card)
+            return
+        # (moved to a monitor with another scaling: painted anew, nothing in it has changed)
+        same_place = layer is not None and layer.devicePixelRatio() == ratio and \
+            self._layer_align == (self._align, self._below)
+        if same_place and layer.size() == size and not (self._panel_area() - region).isEmpty():  # a part of it
+            self._layer = None  # (if painting it fails: then the next one paints it all)
+            _paint_on(layer, lambda q: self._paint_panel_parts(q, region), region)
+            self._layer = layer
+            p.drawImage(0, 0, layer)
+            return
+        new, self._ready = self._ready, None
+        if new is None or new.size() != size:
+            new = self._panel_picture(self.size())
+        parts, listens = self._parts(), self._agent_state == "listening"
+        if same_place and self._moves() and self._press_global is None and not self._same_picture(layer, new):
+            self._morph = motion.PanelMorph(layer, self._layer_parts, self._layer_y, new, parts, self._btn_off.y(),
+                                            strip_now=listens or self._layer_listens)
+            self._timer.start()
+            self._morph.paint(p, self._paint_card)
+        else:
+            p.drawImage(0, 0, new)
+        self._layer, self._layer_parts, self._layer_y = new, parts, self._btn_off.y()
+        self._layer_align, self._layer_listens = (self._align, self._below), listens
+
+    def _panel_picture(self, window: QSize) -> QImage:
+        """Everything but the circles, as it's now, for the window of this size."""
+        return _picture(self, self._paint_panel_parts, window)
+
+    def _same_picture(self, old: QImage, new: QImage) -> bool:
+        """Nothing changed but what moves by itself: the screwdrivers' turning, the agent's moon, a light under the
+        mouse (a change of theirs would start a morph after every full repaint, one after another), and the countdown
+        in the header (it just changes once a minute: an idle button paints that once)."""
+        if old.size() != new.size():
+            return False
+        rects = [r.toAlignedRect() for r in self._work_icons]
+        rects.append(QRectF(self._panel.left() + 1, self._panel.top() + 1, self._panel.width() - 2,
+                            self.PAD + self.HEADER_H - 1).toAlignedRect())
+        rects += [self._zone_rect(zone) for zone, light in self._glow.items() if light.moving]
+        if self._agent_state != "idle" and (c := self._agent_center()) is not None:
+            rects.append(QRectF(c.x() - 21, c.y() - 21, 42, 42).toAlignedRect() & self._strip_area() & self.rect())
+        if rects:
+            ratio, old = new.devicePixelRatio(), old.copy()
+
+            def copy(p: QPainter) -> None:
+                p.setCompositionMode(QPainter.CompositionMode_Source)
+                for r in rects:
+                    p.drawImage(QRectF(r), new,
+                                QRectF(r.x() * ratio, r.y() * ratio, r.width() * ratio, r.height() * ratio))
+            _paint_on(old, copy)
+        return old == new
+
+    def _freeze_morph(self) -> None:
+        """A change of the panel on the way becomes a picture: the next one starts from it."""
+        morph, self._morph = self._morph, None
+        try:
+            self._layer = _picture(self, lambda p: morph.paint(p, self._paint_card))
+            self._layer_parts, self._layer_y = morph.parts_now(), morph.new_y
+        except Exception:  # (without a picture the next change just comes at once)
+            self._layer = None
+
+    def _parts(self) -> dict[str, tuple[float, float]]:
+        """The panel's bands, (top, bottom) measured from the circles' top: what slides when one comes or goes."""
+        zero, top = self._btn_off.y(), self._panel.top()
+        parts = {"card": (top - zero, self._panel.bottom() - zero)}
+        strip = self._panel.bottom() if self._below else top - self.STRIP_H
+        parts["strip"] = (strip - zero, strip + self.STRIP_H - zero)
+        if self._has_version:
+            y = self._version_layout()[0].top()
+            parts["version"] = (y - 1 - zero, y + self.VER_PILL_H + 1 - zero)
+        y = top - zero
+
+        def band(key: str, height: float) -> None:
+            nonlocal y
+            parts[key] = (y, y + height)
+            y += height
+
+        band("head", self.PAD + self.HEADER_H)
+        if self._show_usage:
+            if self._usage and self._usage.limits and self._claude is not False:
+                for lim in self._usage.limits:
+                    band(f"limit:{lim.label}", self.ROW_H)
+            else:
+                band("note", self.ROW_H)
+        if self._sessions:
+            if self._show_usage:
+                band("line", self.SEP_H)
+            for s in self._sessions:
+                band(f"row:{s.id}", self.ROW_H)
+        if self._show_feed:
+            band("feed", self.SEP_H + self.ROW_H + len(self._feed_rows()) * self.FEED_LINE)
+        band("foot", self._panel.bottom() - zero - y)
+        return parts
+
+    def _paint_mic(self, p: QPainter) -> None:
+        """The mic circle: red with the level ring while it listens, orange with the arc while it's busy, and
+        everything between two states (set_state)."""
+        c, r = self._button_center(), self.DIAMETER / 2
+        if self._ring.value > 0.01:
+            ring = r + (2 + self._level * (self.MARGIN - 2)) * self._ring.value
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(229, 72, 77, round(90 * min(1.0, self._ring.value))))
+            p.drawEllipse(c, ring, ring)
+        paint_mic(p, QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r), self._state, self._editing, self._mic_look(),
+                  self._pencil.value)
+        self._paint_arc(p, QRectF(c.x() - r + 4, c.y() - r + 4, 2 * r - 8, 2 * r - 8), COLORS[self._arc_state][1], 3)
+
+    def _paint_arc(self, p: QPainter, rect: QRectF, color: str, width: float) -> None:
+        """The busy arc: a faint whole ring gathers into a quarter that goes round; done, it closes and fades."""
+        k = min(1.0, self._arc.value)
+        if k <= 0.01:
+            return
+        ink = QColor(color)
+        ink.setAlphaF(k)
+        pen = QPen(ink, width)
+        pen.setCapStyle(Qt.RoundCap)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        p.drawArc(rect, int(-math.degrees(self._phase) * 16 * 2), round((90 + 268 * (1 - k)) * 16))
 
     def _paint_speaker(self, p: QPainter) -> None:
         """The speaker circle, styled like the mic: white speaker = Orbit makes sounds, grey crossed speaker =
@@ -1124,12 +1524,15 @@ class FloatingButton(QWidget):
         a click does then). Lighter under the mouse, darker while pressed."""
         rect = self._speaker_rect()
         if self._reading:
-            bg = QColor(theme.ACCENT).lighter(112) if self._speaker_hover else QColor(theme.ACCENT)
+            dark, light = QColor(theme.ACCENT), QColor(theme.ACCENT).lighter(112)
         else:
-            bg = theme.tint("#3B4356" if self._speaker_hover else "#2F3542")
+            dark, light = theme.tint("#2F3542"), theme.tint("#3B4356")
+        lit = self._glow.get("speaker")
+        k = lit.value if lit and lit.moving else float(self._speaker_hover)
+        bg = motion.mix(dark, light, k)
         if self._speaker_down:
             bg = bg.darker(118)
-        outline = QColor(255, 255, 255, 60) if self._speaker_hover else QColor(0, 0, 0, 60)
+        outline = motion.mix(QColor(0, 0, 0, 60), QColor(255, 255, 255, 60), k)
         p.setPen(QPen(outline, max(1.0, rect.width() / 40)))
         p.setBrush(bg)
         p.drawEllipse(rect)
@@ -1181,11 +1584,19 @@ class FloatingButton(QWidget):
         for name, c in dots:
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(theme.THEMES[name][1]))
-            p.drawEllipse(c, r, r)
+            wide = r + 1.2 * self._light(f"dot:{name}")
+            p.drawEllipse(c, wide, wide)
             if name == theme.current:
                 p.setPen(QPen(QColor("#E6E8EC"), 1.5))
                 p.setBrush(Qt.NoBrush)
                 p.drawEllipse(c, r + 2.5, r + 2.5)
+
+    def _paint_chip(self, p: QPainter, c: QPointF, zone: str) -> None:
+        """A chip's disc, lighter under the mouse."""
+        k, r = self._light(zone), self.AGENT_D / 2
+        p.setPen(QPen(QColor(255, 255, 255, round(28 + 42 * k)), 1))
+        p.setBrush(motion.mix(theme.tint("#181B22"), theme.tint("#2A3245"), k))
+        p.drawEllipse(c, r - 0.5, r - 0.5)
 
     def _paint_fold_chip(self, p: QPainter) -> None:
         """The fold chip, a chip like the history's with a bold white dash (minimize), lighter under the mouse.
@@ -1193,10 +1604,7 @@ class FloatingButton(QWidget):
         c = self._fold_center()
         if c is None:
             return
-        r = self.AGENT_D / 2
-        p.setPen(QPen(QColor(255, 255, 255, 70 if self._collapse_hover else 28), 1))
-        p.setBrush(theme.tint("#2A3245" if self._collapse_hover else "#181B22"))
-        p.drawEllipse(c, r - 0.5, r - 0.5)
+        self._paint_chip(p, c, "fold")
         p.setPen(QPen(QColor("#E6E8EC"), 2, Qt.SolidLine, Qt.RoundCap))
         p.drawLine(QPointF(c.x() - 5.5, c.y() + 0.5), QPointF(c.x() + 5.5, c.y() + 0.5))
 
@@ -1209,16 +1617,13 @@ class FloatingButton(QWidget):
         clockwise from the orbit's right end, behind the planet on the far side; None = where it sits)."""
         c = self._button_center() if c is None else c
         r = self.ICON_D / 2 * scale
-        listening = self._state == "recording" or self._agent_state == "listening"
-        if listening:
-            ring = r + 2 + self._level * (self.MARGIN - 2)
+        ringed = 1.0 if self._agent_state == "listening" else self._ring.value
+        if ringed > 0.01:
+            ring = r + (2 + self._level * (self.MARGIN - 2)) * ringed
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor(229, 72, 77, 90))
+            p.setBrush(QColor(229, 72, 77, round(90 * min(1.0, ringed))))
             p.drawEllipse(c, ring, ring)
-        bg = QColor(COLORS["recording"][0]) if listening else QColor(COLORS["error"][0]) \
-            if self._state == "error" else theme.tint("#0B1020")
-        if self._hovered and not listening:
-            bg = bg.lighter(150)
+        bg = self._icon_look()
         p.setPen(QPen(QColor(255, 255, 255, 50), 1))
         p.setBrush(bg)
         p.drawEllipse(c, r - 0.5, r - 0.5)
@@ -1258,13 +1663,8 @@ class FloatingButton(QWidget):
         if not behind:
             paint_moon()
         p.restore()
-        if self._state in ("busy", "loading"):
-            pen = QPen(QColor(COLORS["busy"][0] if self._state == "busy" else COLORS["loading"][1]), 2.5)
-            pen.setCapStyle(Qt.RoundCap)
-            p.setPen(pen)
-            p.setBrush(Qt.NoBrush)
-            arc = QRectF(c.x() - r + 2, c.y() - r + 2, 2 * r - 4, 2 * r - 4)
-            p.drawArc(arc, int(-math.degrees(self._phase) * 16 * 2), 90 * 16)
+        self._paint_arc(p, QRectF(c.x() - r + 2, c.y() - r + 2, 2 * r - 4, 2 * r - 4),
+                        COLORS["busy"][0] if self._arc_state == "busy" else COLORS["loading"][1], 2.5)
         if self._attention:  # a session waits for the user
             dot = QPointF(c.x() + r * 0.72, c.y() - r * 0.72)
             p.setPen(QPen(bg, 2))
@@ -1295,7 +1695,8 @@ class FloatingButton(QWidget):
         if label:
             bg = QColor(theme.ACCENT)
             p.setPen(Qt.NoPen)
-            p.setBrush(bg.lighter(115) if self._version_hover else bg)
+            lit = self._glow.get("version")
+            p.setBrush(motion.mix(bg, bg.lighter(115), lit.value if lit and lit.moving else float(self._version_hover)))
             p.drawRoundedRect(button, button.height() / 2, button.height() / 2)
             p.setFont(button_font)
             p.setPen(QColor(theme.ON_ACCENT))
@@ -1308,9 +1709,7 @@ class FloatingButton(QWidget):
         if c is None:
             return
         r = self.AGENT_D / 2
-        p.setPen(QPen(QColor(255, 255, 255, 28), 1))
-        p.setBrush(theme.tint("#181B22"))
-        p.drawEllipse(c, r - 0.5, r - 0.5)
+        self._paint_chip(p, c, "notes")
         ink = QColor("#C9D1DC")
         cover = QRectF(c.x() - 5, c.y() - 7.5, 12, 15)
         p.setPen(QPen(ink, 1.4))
@@ -1336,16 +1735,16 @@ class FloatingButton(QWidget):
 
     def _paint_history_chip(self, p: QPainter) -> None:
         """The session history: a clock with an arrow going back, in a chip like the notebook's."""
-        self._paint_glyph_chip(p, self._history_center(), HISTORY_GLYPH, 15)
+        self._paint_glyph_chip(p, self._history_center(), HISTORY_GLYPH, 15, "history")
 
     def _paint_new_chip(self, p: QPainter) -> None:
         """The + for a new session in a favourite folder, a chip like the history's."""
-        self._paint_glyph_chip(p, self._new_center(), ADD_GLYPH, 13)
+        self._paint_glyph_chip(p, self._new_center(), ADD_GLYPH, 13, "new")
 
     def _paint_phone_chip(self, p: QPainter) -> None:
         """The Autopilot: a phone in a chip like the +'s, with how many sessions are on it (in the accent colour)."""
         c = self._phone_center()
-        self._paint_glyph_chip(p, c, PHONE_GLYPH, 14)
+        self._paint_glyph_chip(p, c, PHONE_GLYPH, 14, "phone")
         if c is None or not self._autopilots:
             return
         r = self.AGENT_D / 2
@@ -1361,17 +1760,15 @@ class FloatingButton(QWidget):
         p.drawText(QRectF(badge.x() - 6.5, badge.y() - 6.5, 13, 13), Qt.AlignCenter,
                    str(self._autopilots) if self._autopilots < 10 else "9+")
 
-    def _paint_glyph_chip(self, p: QPainter, c: QPointF | None, glyph: str, size: int) -> None:
+    def _paint_glyph_chip(self, p: QPainter, c: QPointF | None, glyph: str, size: int, zone: str) -> None:
         if c is None:
             return
         r = self.AGENT_D / 2
-        p.setPen(QPen(QColor(255, 255, 255, 28), 1))
-        p.setBrush(theme.tint("#181B22"))
-        p.drawEllipse(c, r - 0.5, r - 0.5)
+        self._paint_chip(p, c, zone)
         font = QFont(theme.icon_font())
         font.setPixelSize(size)
         p.setFont(font)
-        p.setPen(QColor("#C9D1DC"))
+        p.setPen(motion.mix(QColor("#C9D1DC"), QColor("#FFFFFF"), self._light(zone)))
         p.drawText(QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r), Qt.AlignCenter, glyph)
 
     def _paint_agent_chip(self, p: QPainter) -> None:
@@ -1388,9 +1785,13 @@ class FloatingButton(QWidget):
             halo = QColor(color)
             halo.setAlpha(int(45 + 60 * pulse))
             p.setBrush(halo)
+            p.save()  # (not over the panel's edge: a frame of the chip repaints only the strip)
+            p.setClipRect(self._strip_area(), Qt.IntersectClip)
             p.drawEllipse(c, r + 1.5 + 3.5 * pulse, r + 1.5 + 3.5 * pulse)
-        bg = QColor(LISTEN) if state == "listening" else theme.tint("#181B22")
-        p.setPen(QPen(QColor(255, 255, 255, 28), 1))
+            p.restore()
+        k = self._light("agent")
+        bg = QColor(LISTEN) if state == "listening" else motion.mix(theme.tint("#181B22"), theme.tint("#2A3245"), k)
+        p.setPen(QPen(QColor(255, 255, 255, round(28 + 42 * k)), 1))
         p.setBrush(bg)
         p.drawEllipse(c, r - 0.5, r - 0.5)
 
@@ -1447,14 +1848,20 @@ class FloatingButton(QWidget):
     def _paint_work_icons(self) -> None:
         """Only the screwdrivers: the panel's background under each (set, not blended: the square may still hold the
         last frame) and the screwdriver turned a bit further."""
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        for rect in self._work_icons:
-            p.setCompositionMode(QPainter.CompositionMode_Source)
-            p.fillRect(rect.toAlignedRect(), self._panel_bg())
-            p.setCompositionMode(QPainter.CompositionMode_SourceOver)
-            _screwdriver(p, rect.center(), self._work_angle())
-        p.end()
+        for on in (self, self._layer):  # (its picture must be what's on the screen: _paint_panel_picture)
+            if on is None:
+                continue
+            p = QPainter(on)
+            p.setRenderHint(QPainter.Antialiasing)
+            for rect in self._work_icons:
+                p.setCompositionMode(QPainter.CompositionMode_Source)
+                p.fillRect(rect.toAlignedRect(), self._panel_bg())
+                p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+                row = next((s.id for r, s in self._session_rows if r.contains(rect.center())), "")
+                if light := self._light(f"row:{row}"):
+                    p.fillRect(rect.toAlignedRect(), QColor(255, 255, 255, round(15 * light)))
+                _screwdriver(p, rect.center(), self._work_angle())
+            p.end()
 
     @staticmethod
     def _panel_bg() -> QColor:
@@ -1462,12 +1869,17 @@ class FloatingButton(QWidget):
         bg.setAlpha(235)
         return bg
 
-    def _paint_panel(self, p: QPainter) -> None:
-        rect = self._panel
-        bg = self._panel_bg()
+    def _paint_card(self, p: QPainter, top: float, bottom: float) -> None:
+        """The empty panel from top to bottom (while it grows or shrinks)."""
+        rect = QRectF(self._panel.left(), top, self._panel.width(), bottom - top)
         p.setPen(QPen(QColor(255, 255, 255, 28), 1))
-        p.setBrush(bg)
+        p.setBrush(self._panel_bg())
         p.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 10, 10)
+
+    def _paint_panel(self, p: QPainter, region: QRegion | None = None) -> None:
+        """region: only sessions' rows in it are painted (a light under the mouse), None = everything."""
+        rect = self._panel
+        self._paint_card(p, rect.top(), rect.bottom())
 
         font = QFont("Segoe UI")
         font.setPixelSize(11)
@@ -1476,7 +1888,14 @@ class FloatingButton(QWidget):
         text, dim = QColor("#E6E8EC"), QColor("#9AA1AD")
         x, right = rect.left() + 10, rect.right() - 10
         y = rect.top() + self.PAD
+        if region is not None and self._session_rows and \
+                (region - QRegion(QRectF(rect.left(), self._session_rows[0][0].top(), rect.width(),
+                                         self.ROW_H * len(self._session_rows)).toAlignedRect())
+                 & QRegion(rect.toAlignedRect())).isEmpty():
+            self._paint_sessions(p, x, right, self._session_rows[0][0].top(), font, bold, text, dim, region)
+            return
 
+        self._work_icons = []
         header = QRectF(x, y, right - x, self.HEADER_H)
         p.setFont(bold)
         p.setPen(dim)
@@ -1600,10 +2019,10 @@ class FloatingButton(QWidget):
         return y
 
     def _paint_sessions(self, p: QPainter, x: float, right: float, y: float, font: QFont, bold: QFont,
-                        text: QColor, dim: QColor) -> float:
+                        text: QColor, dim: QColor, region: QRegion | None = None) -> float:
         """One row per Claude Code session: status dot, its topic (with a /loop: a mark and until when; with
         background shells it doesn't need: an orange mark and how many), its folder, what it's doing, how full its
-        context is."""
+        context is. region: only the rows in it."""
         pct_w, state_w, gap, icon_w = 34, 70, 10, 12
         metrics, bold_metrics = QFontMetricsF(font), QFontMetricsF(bold)
         icon_font = QFont(theme.icon_font())
@@ -1617,7 +2036,16 @@ class FloatingButton(QWidget):
             if self._sessions else 0.0
         for s in self._sessions:
             row = QRectF(x, y, right - x, self.ROW_H)
-            self._session_rows.append((row.adjusted(-6, 0, 6, 0), s))
+            wide = row.adjusted(-6, 0, 6, 0)
+            if region is None:
+                self._session_rows.append((wide, s))
+            elif not region.intersects(wide.toAlignedRect()):
+                y += self.ROW_H
+                continue
+            if light := self._light(f"row:{s.id}"):  # under the mouse: a click goes to its window
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(255, 255, 255, round(15 * light)))
+                p.drawRoundedRect(wide.adjusted(3, 0.5, 0, -0.5), 5, 5)
             hue = QColor(colors.accent(colors.color_for(s.cwd or s.folder, self._folder_colors)))
             p.setPen(Qt.NoPen)
             p.setBrush(hue)  # its folder's colour, as its terminal's background (colors.py)
@@ -1689,7 +2117,8 @@ class FloatingButton(QWidget):
             icon = QRectF(row.right() - pct_w - metrics.horizontalAdvance(label) - 19,
                           row.center().y() - 8, 16, 16)
             if s.state == "working":
-                self._work_icons.append(icon)
+                if region is None:
+                    self._work_icons.append(icon)
                 _screwdriver(p, icon.center(), self._work_angle())
             elif s.state in ("done", "idle"):
                 p.setFont(check_font)
@@ -1829,7 +2258,7 @@ class FloatingButton(QWidget):
 
     def event(self, event):
         if event.type() == QEvent.ToolTip:
-            pos = event.position() if hasattr(event, "position") else QPointF(event.pos())
+            pos = self._at(event.position() if hasattr(event, "position") else QPointF(event.pos()))
             session, dot = self._session_at(pos), self._dot_at(pos)
             if self._collapsed:
                 tip = ("Orbit je zbalený. Klikni a rozbalí se celý panel.\nDiktování jede dál, ikonka při něm "
@@ -1876,7 +2305,7 @@ class FloatingButton(QWidget):
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self._press_global = event.globalPosition().toPoint()
-            self._press_pos = self.pos()
+            self._press_pos = self.button_pos()
             self._dragging = False
             d = event.position() - self._button_center()
             self._press_on_speaker = self._on_speaker(event.position())
@@ -1892,7 +2321,7 @@ class FloatingButton(QWidget):
         elif event.button() == Qt.RightButton:
             if self._on_speaker(event.position()):  # the sound options
                 self.speaker_menu_requested.emit(event.globalPosition().toPoint())
-            elif session := self._session_at(event.position()):  # its folder's colour (and Orbit's menu in it)
+            elif session := self._session_at(self._at(event.position())):  # its folder's colour (and Orbit's menu)
                 self.folder_menu_requested.emit(session.cwd or session.folder, session.id,
                                                 event.globalPosition().toPoint())
             else:
@@ -1900,32 +2329,38 @@ class FloatingButton(QWidget):
 
     def mouseMoveEvent(self, event):
         if self._press_global is None:  # just moving over it (mouse tracking): the speaker lights up under it
-            self._set_speaker_hover(self._on_speaker(event.position()))
-            self._set_version_hover(self._on_version_button(event.position()))  # so does the version's button
-            self._set_collapse_hover(self._on_fold(event.position()))  # and the fold chip
+            pos = self._at(event.position())
+            self._set_hot(self._zone_at(pos))
+            self._set_speaker_hover(self._on_speaker(pos))
+            self._set_version_hover(self._on_version_button(pos))  # so does the version's button
+            self._set_collapse_hover(self._on_fold(pos))  # and the fold chip
             return
         delta = event.globalPosition().toPoint() - self._press_global
         if not self._dragging and delta.manhattanLength() > 6:
             self._dragging = True  # it's a drag, not push-to-talk
             if self._press_on_button:
                 self.cancelled.emit()
+            self._set_hot("")
             self._set_speaker_hover(False)
         if self._dragging:
-            self.move(self._press_pos + delta)
+            self.move(self._press_pos + delta - self._btn_off)  # (by the circles: rows may come or go meanwhile)
 
     def mouseReleaseEvent(self, event):
         if event.button() != Qt.LeftButton or self._press_global is None:
             return
         self._press_global = None
+        pos = self._at(event.position())
         if self._speaker_down:
             self._speaker_down = False
             self.update(self._speaker_area())
         if self._dragging:
             self._auto_align()
+            if self._slack:  # dropped near the screen's edge: the spare room ends there (_room)
+                self._relayout()
             self.moved.emit(self.button_pos())
         elif self._collapsed:
             self._fold(False)
-        elif self._on_fold(event.position()):
+        elif self._on_fold(pos):
             self._fold(True)
         elif self._press_on_button:
             self.released.emit()
@@ -1935,31 +2370,70 @@ class FloatingButton(QWidget):
             (self.stop_reading if self._press_reading else self.mute_toggled).emit()
             if self._speaker_hover:
                 QToolTip.showText(QCursor.pos(), self._speaker_tooltip(), self)
-        elif self._on_version_button(event.position()):
+        elif self._on_version_button(pos):
             self.claude_update_clicked.emit()
-        elif self._on_agent(event.position()):
+        elif self._on_agent(pos):
             self.agent_clicked.emit()
-        elif self._on_history(event.position()):
+        elif self._on_history(pos):
             self.sessions_history_clicked.emit()
-        elif self._on_new(event.position()):
+        elif self._on_new(pos):
             c, r = self._new_center(), self.AGENT_D / 2
             # the menu opens away from the panel: up from a strip above it, down from one below it
             anchor = QPointF(c.x() - r, c.y() + (r + 4 if self._below else -r - 4))
             self.new_session_clicked.emit(self.mapToGlobal(anchor).toPoint(), not self._below)
-        elif self._on_phone(event.position()):
+        elif self._on_phone(pos):
             self.autopilot_clicked.emit()
-        elif self._on_notes(event.position()):
+        elif self._on_notes(pos):
             self.notes_clicked.emit()
-        elif self._on_dictations(event.position()):
+        elif self._on_dictations(pos):
             self.dictation_history_clicked.emit()
-        elif dot := self._dot_at(event.position()):
+        elif dot := self._dot_at(pos):
             self.theme_chosen.emit(dot)
-        elif self._cta_rect.contains(event.position()):
+        elif self._cta_rect.contains(pos):
             (self.statusline_clicked if self._cta_kind == "statusline" else self.connect_clicked).emit()
-        elif self._feed_rect.contains(event.position()) and (self._agent_feed or {}).get("send", {}).get("session_id"):
+        elif self._feed_rect.contains(pos) and ((self._agent_feed or {}).get("send") or {}).get("session_id"):
             self.session_clicked.emit(self._agent_feed["send"]["session_id"])
-        elif session := self._session_at(event.position()):
+        elif session := self._session_at(pos):
             self.session_clicked.emit(session.id)
+
+
+class Handover:
+    """What a new bubble opens out of (the words next to the circles, or the bubble before it): its card and its
+    picture without the card, both on the screen, and how to take the old window away once the new one shows."""
+
+    def __init__(self, card: QRectF, picture: QImage, at: QPoint, done, tail: bool = False):
+        self.card, self.picture, self.at, self.done, self.tail = card, picture, at, done, tail
+
+
+def _picture(widget: QWidget, paint, size: QSize | None = None) -> QImage:
+    """What paint(painter) paints into a window of this size (None: the widget's own)."""
+    ratio, size = widget.devicePixelRatioF(), size or widget.size()
+    image = QImage(round(size.width() * ratio), round(size.height() * ratio), QImage.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(ratio)
+    image.fill(Qt.transparent)
+    _paint_on(image, paint)
+    return image
+
+
+def _paint_on(image: QImage, paint, region: QRegion | None = None) -> None:
+    """paint(painter) into the image (region: only that, cleared first). The painter ends whatever happens: an image
+    that goes with its painter still active takes the whole of Orbit with it."""
+    p = QPainter(image)
+    try:
+        p.setRenderHint(QPainter.Antialiasing)
+        if region is not None:
+            p.setClipRegion(region)
+            p.setCompositionMode(QPainter.CompositionMode_Source)
+            p.fillRect(region.boundingRect(), Qt.transparent)
+            p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        paint(p)
+    finally:
+        p.end()
+
+
+def _between(a: QRectF, b: QRectF, t: float) -> QRectF:
+    return QRectF(a.x() + (b.x() - a.x()) * t, a.y() + (b.y() - a.y()) * t,
+                  a.width() + (b.width() - a.width()) * t, a.height() + (b.height() - a.height()) * t)
 
 
 class Bubble(QWidget):
@@ -2006,14 +2480,46 @@ class Bubble(QWidget):
         self._timer.timeout.connect(self.dismiss)
         self._fade = QPropertyAnimation(self, b"windowOpacity", self)
         self._slide = QPropertyAnimation(self, b"pos", self)
+        self._from: Handover | None = None  # what it opens out of, and how far it is
+        self._open = motion.Spring(1.0, 0.36)
+        self._ticker = motion.Ticker(self._tick, self._opened)
+
+    def handover(self) -> Handover | None:
+        """For the bubble that replaces it: it opens out of this one's card."""
+        if not self.isVisible() or self._closing or not foldfx.animations_on():
+            return None
+        return Handover(self._card_now().translated(QPointF(self.pos())), _picture(self, self._paint_content),
+                        self.pos(), lambda: self.dismiss(at_once=True), bool(self._tail))
+
+    def _card_now(self) -> QRectF:
+        """The card on its way out of what it opens out of."""
+        if self._from is None or not self._open.moving:
+            return self._card()
+        return _between(self._from.card.translated(-QPointF(self.pos())), self._card(), self._open.value)
+
+    def _tick(self, dt: float) -> None:
+        if not self._open.step(dt):
+            self._opened()
+        self.update()
+
+    def _opened(self) -> None:
+        self._ticker.stop()
+        self._open.to(1.0, move=False)
+        self._from = None
+        self.update()
+
+    def closeEvent(self, event):
+        self._opened()
+        super().closeEvent(event)
 
     def _card(self) -> QRectF:
         x = self.SHADOW + (self.TAIL if self._tail == "left" else 0)
         return QRectF(x, self.SHADOW, self.W, self._card_h)
 
-    def show_near(self, circle: QRect | None, panel: str | None = None) -> None:
+    def show_near(self, circle: QRect | None, panel: str | None = None, out_of: Handover | None = None) -> None:
         """circle: the mic button on screen (None = the button is hidden: bottom right corner, no tail);
-        panel: 'above' / 'below' / None – where the limits panel is, so the bubble stays clear of it."""
+        panel: 'above' / 'below' / None – where the limits panel is, so the bubble stays clear of it;
+        out_of: the words or the bubble it opens out of (it doesn't slide in then)."""
         screen = (QGuiApplication.screenAt(circle.center()) if circle else None) or QGuiApplication.primaryScreen()
         geo = screen.availableGeometry()
         s = self.SHADOW
@@ -2034,10 +2540,22 @@ class Bubble(QWidget):
             target = QPoint(x, top - s)
             start = target + QPoint(dx, 0)  # slides out of the button
             self._tail_y = min(max(circle.center().y() - top, 16), self._card_h - 16) + s
+        if out_of is not None:
+            self.move(target)
+            self._from = out_of
+            self._open.to(0.0, move=False)
+            self._open.to(1.0)
+            self.show()
+            self.repaint()  # on the screen with what's there now, then the old one goes: never neither
+            out_of.done()
+            self._ticker.start()
+            self._timer.start(self._duration)
+            return
         self.move(start)
         self.setWindowOpacity(0.0)
         self.show()
         self._fade.setDuration(180)
+        self._fade.setEasingCurve(QEasingCurve.OutCubic)
         self._fade.setStartValue(0.0)
         self._fade.setEndValue(1.0)
         self._fade.start()
@@ -2048,13 +2566,19 @@ class Bubble(QWidget):
         self._slide.start()
         self._timer.start(self._duration)
 
-    def dismiss(self) -> None:
+    def dismiss(self, at_once: bool = False) -> None:
+        """at_once: another bubble already shows where it was."""
         if self._closing:
             return
         self._closing = True
         self._timer.stop()
         self._fade.stop()
-        self._fade.setDuration(220)
+        if at_once:
+            self.closed.emit()
+            self.close()
+            return
+        self._fade.setEasingCurve(QEasingCurve.InOutSine)
+        self._fade.setDuration(260)
         self._fade.setStartValue(self.windowOpacity())
         self._fade.setEndValue(0.0)
         self._fade.finished.connect(self.close)
@@ -2082,20 +2606,35 @@ class Bubble(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        card = self._card()
+        card, k = self._card_now(), min(1.0, self._open.value) if self._from else 1.0
+        radius = 12 if k >= 1 or self._from.tail else 12 + 2 * (1 - k)  # (the words' pill has 14)
+        self._paint_card(p, card, radius, k)
+        if k >= 1:
+            self._paint_content(p)
+            return
+        clip = QPainterPath()
+        clip.addRoundedRect(card.adjusted(1, 1, -1, -1), radius, radius)
+        p.setClipPath(clip)
+        p.setOpacity(1 - motion.smooth(0, 0.45, k))  # what was there goes, then what it says comes
+        p.drawImage(self._from.at - self.pos(), self._from.picture)
+        p.setOpacity(motion.smooth(0.4, 1.0, k))
+        self._paint_content(p)
+
+    def _paint_card(self, p: QPainter, card: QRectF, radius: float, k: float) -> None:
         p.setPen(Qt.NoPen)
         for i in range(1, 7):  # soft shadow
             p.setBrush(QColor(0, 0, 0, 9))
-            p.drawRoundedRect(card.adjusted(-i * 1.6, -i * 1.2 + 2, i * 1.6, i * 1.6 + 2), 12 + i, 12 + i)
+            p.drawRoundedRect(card.adjusted(-i * 1.6, -i * 1.2 + 2, i * 1.6, i * 1.6 + 2), radius + i, radius + i)
 
         shape = QPainterPath()
-        shape.addRoundedRect(card.adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
-        if self._tail:
+        shape.addRoundedRect(card.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
+        grown = 1.0 if k >= 1 or (self._from and self._from.tail) else motion.smooth(0.35, 1, k)  # the tail comes last
+        if self._tail and grown > 0.05:
             edge = card.right() - 1 if self._tail == "right" else card.left() + 1
-            tip = card.right() + self.TAIL if self._tail == "right" else card.left() - self.TAIL
+            tip = card.right() + self.TAIL * grown if self._tail == "right" else card.left() - self.TAIL * grown
             tail = QPainterPath()
-            tail.addPolygon(QPolygonF([QPointF(edge, self._tail_y - 7), QPointF(tip, self._tail_y),
-                                       QPointF(edge, self._tail_y + 7)]))
+            tail.addPolygon(QPolygonF([QPointF(edge, self._tail_y - 7 * grown), QPointF(tip, self._tail_y),
+                                       QPointF(edge, self._tail_y + 7 * grown)]))
             shape = shape.united(tail)
         bg = theme.tint("#181B22")
         bg.setAlpha(245)
@@ -2103,7 +2642,8 @@ class Bubble(QWidget):
         p.setBrush(bg)
         p.drawPath(shape)
 
-        color = QColor(self._color)
+    def _paint_content(self, p: QPainter) -> None:
+        card, color = self._card(), QColor(self._color)
         icon = QRectF(card.left() + self.PAD, card.top() + self.PAD, self.ICON, self.ICON)
         halo = QColor(color)
         halo.setAlpha(38)
@@ -2144,30 +2684,50 @@ class StatusChip(QWidget):
     """What Orbit is busy with once the key is let go, in words next to the circles: "Přepisuji…", "Claude kontroluje
     přepis…" (Pepa 24 Oct: the orange mic is fine, but "někomu to nemusí docvaknout"). A pill in the panel's style
     with a moon going round its orbit (the agent's "thinking"), on the side facing the screen's middle: where a
-    bubble comes, and a bubble covers it. Never takes focus or the mouse; FloatingButton places it (set_status)."""
+    bubble comes, and a bubble covers it. Never takes focus or the mouse; FloatingButton places it (set_status).
+
+    One piece from the key's release to the text in the window: it opens out of the button (the orbit first, then its
+    words), its words fade into each other while its width follows, and when the text is in (tick_off) the orbit
+    closes into a check mark and goes back into the button; a bubble opens out of it instead (handover). The window
+    is always as wide as a bubble's card and only the pill in it moves. Nothing waits for it: it says what's going on
+    a moment longer than needed at most (HOLD_S), never the other way round.
+
+    How much of it there is goes by how long it takes (most texts are in 0.8-1.8 s after the key is let go, a quarter
+    in about 0.6 s): under 0.7 s none, up to a second just the orbit turning into the check mark, and words only
+    when there's time to read them. Words that open and close again at once would flicker."""
 
     H = 28
     SHADOW = 6
     GAP = Bubble.GAP + Bubble.TAIL  # from the circles: under a bubble's card, not its tail
-    DELAY_MS = 300  # a quick transcription shows no words (they'd only flash)
+    DELAY_MS = 450  # a quick transcription shows nothing (counted from the closed microphone: 250 ms after the key)
+    ORBIT_S = 0.3  # just the orbit before the words open next to it
+    HOLD_S = 0.4  # words that came stay at least this long before other words
+    TICK_S = 0.62  # the check mark, from the moment the text is in
     MOON = "#F5A524"  # the busy mic's orange
+    DONE = "#3DD68C"
 
     def __init__(self):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
                          | Qt.WindowDoesNotAcceptFocus | Qt.WindowTransparentForInput)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
-        self._text = ""
+        self._text = ""  # what it should say
+        self._said, self._before = "", ""  # what it says, and the words fading out
+        self._before_look = (1.0, 0.0)  # how visible those were and how high, when they started to
+        self._said_s = 0.0  # how long already
         self._circle: QRect | None = None
+        self._left = True  # it's left of the circles
         self._phase = 0.0
         self._font = QFont("Segoe UI Variable Text")
         self._font.setPixelSize(12)
-        self._timer = QTimer(self, interval=33)
-        self._timer.timeout.connect(self._tick)
+        self._there = motion.Spring(0.0, 0.2, 0.01)  # on the screen (its opacity, a small step out of the button)
+        self._width = motion.Spring(self.H, 0.26, 0.3)
+        self._words = motion.Spring(1.0, 0.32)  # from the words before to these
+        self._check = motion.Spring(0.0, 0.3)  # the orbit closing into a check mark
+        self._ticked_s = -1.0  # since the text is in (-1 = it isn't)
+        self._timer = motion.Ticker(self._tick, lambda: self._gone(back=False))
         self._delay = QTimer(self, singleShot=True, interval=self.DELAY_MS)
         self._delay.timeout.connect(self._appear)
-        self._fade = QPropertyAnimation(self, b"windowOpacity", self)
-        self._fade.finished.connect(self._faded)
 
     @property
     def text(self) -> str:
@@ -2180,68 +2740,152 @@ class StatusChip(QWidget):
         if not text:
             self._text = ""
             self._delay.stop()
-            if self.isVisible() and self._fade.endValue() != 0.0:
-                self._animate(0.0, 200)
+            if self._ticked_s < 0:
+                self._go()
             return
-        changed = text != self._text
         self._text, self._circle = text, circle
-        if self.isVisible() and self._fade.endValue() == 0.0:  # fading out: back at once
-            self._appear()
+        if not self.isVisible():
+            if not self._delay.isActive():
+                self._delay.start()
+            return
+        self._place()
+        moves = foldfx.animations_on()
+        if self._there.target == 0.0 or self._ticked_s >= 0:  # going (or a check mark): back at once
+            self._ticked_s = -1.0
+            self._check.to(0.0, moves)
+            self._there.to(1.0, moves)
+            self._show_words(text)
+        elif not moves:
+            self._show_words(text)
+        self._timer.start()
+
+    def leave(self) -> None:
+        """Away now, a check mark too (the next recording starts, the button is hidden)."""
+        self._text = ""
+        self._delay.stop()
+        self._go()
+
+    def tick_off(self) -> None:
+        """The text is in the window."""
+        self._delay.stop()
+        if self._there.value < 0.3 or not foldfx.animations_on():  # (not there, or only just coming)
+            self._go()
+            return
+        self._ticked_s = 0.0
+        self._there.to(1.0)
+        self._check.to(1.0)
+        self._width.to(self.H)
+        self._change_words("")
+        self._timer.start()
+
+    def handover(self) -> Handover | None:
+        """For a bubble that opens out of it (then it's gone); None when it isn't on the screen."""
+        if not self.isVisible() or self._there.value < 0.3 or not foldfx.animations_on():
+            return None
+        return Handover(self._pill().translated(QPointF(self.pos())), _picture(self, self._paint_content), self.pos(),
+                        self._gone)
+
+    def _go(self) -> None:
+        """Fades out (into the button)."""
+        if not foldfx.animations_on():
+            self._gone()
         elif self.isVisible():
-            self._place()
-            if changed:
-                self.update()
-        elif not self._delay.isActive():
+            self._there.to(0.0)
+            self._timer.start()
+
+    def _gone(self, back: bool = True) -> None:
+        self._timer.stop()
+        self._delay.stop()
+        self._there.to(0.0, move=False)
+        self._check.to(0.0, move=False)
+        self._ticked_s, self._said, self._before = -1.0, "", ""
+        self.hide()
+        if back and self._text:  # a bubble opened out of it while it's busy: back under it, for when that goes
             self._delay.start()
 
+    def _wanted_width(self, text: str) -> float:
+        """The pill's with these words: never wider than a bubble's card, which covers it."""
+        return min(Bubble.W, round(10 + 14 + 8 + QFontMetricsF(self._font).horizontalAdvance(text) + 13))
+
+    def _show_words(self, text: str, move: bool = True) -> None:
+        move = move and foldfx.animations_on()
+        if text != self._said:
+            self._change_words(text, move)
+        self._width.to(self._wanted_width(text), move)
+
+    def _change_words(self, text: str, move: bool = True) -> None:
+        self._before_look = self._words_look()  # (words that were only just coming don't light up to go)
+        self._before, self._said, self._said_s = self._said, text, 0.0
+        self._words.to(0.0, move=False)
+        self._words.to(1.0, move)
+
+    def _words_look(self) -> tuple[float, float]:
+        """The words it says as they're painted now: (how visible 0-1, how much below their place)."""
+        return motion.smooth(0.42, 1, self._words.value), 4 * (1 - self._words.value)
+
     def _place(self) -> None:
-        circle, s = self._circle, self.SHADOW
-        # never wider than a bubble's card, which covers it
-        w = min(Bubble.W, round(10 + 14 + 8 + QFontMetricsF(self._font).horizontalAdvance(self._text) + 13))
+        """The window: as wide as the widest pill, on the circles' side that faces the screen's middle."""
+        circle, s, w = self._circle, self.SHADOW, Bubble.W
         screen = QGuiApplication.screenAt(circle.center()) or QGuiApplication.primaryScreen()
         geo = screen.availableGeometry()
-        x = circle.left() - self.GAP - w if circle.center().x() > geo.center().x() else circle.right() + 1 + self.GAP
-        x = max(geo.left() + 4, min(x, geo.right() - 4 - w))
+        self._left = circle.center().x() > geo.center().x()
+        x = circle.left() - self.GAP - w if self._left else circle.right() + 1 + self.GAP
         self.setFixedSize(w + 2 * s, self.H + 2 * s)
         self.move(x - s, circle.center().y() - self.H // 2 - s)
+        self.update()
 
     def _appear(self) -> None:
         if not self._text:
             return
+        move = foldfx.animations_on()
         self._place()
-        if not self.isVisible():
-            self.setWindowOpacity(0.0)
-            self.show()
-            _no_activate(self)
-            # a bubble that's up stays on top of it (its card is where this goes)
-            for w in QApplication.topLevelWidgets():
-                if isinstance(w, Bubble) and w.isVisible():
-                    _put_on_top(w)
+        self._ticked_s = -1.0
+        self._check.to(0.0, move=False)
+        self._before, self._said, self._said_s = "", "", 0.0
+        self._width.to(self.H, move=False)  # just the orbit, next to the circles (_tick brings the words)
+        if not move:
+            self._show_words(self._text)
+        self._there.to(0.0, move=False)
+        self._there.to(1.0, move)
+        self.setWindowOpacity(self._there.value)
+        self.show()
+        _no_activate(self)
+        # a bubble that's up stays on top of it (its card is where this goes)
+        for w in QApplication.topLevelWidgets():
+            if isinstance(w, Bubble) and w.isVisible():
+                _put_on_top(w)
         self._timer.start()
-        self._animate(1.0, 150)
 
-    def _animate(self, target: float, ms: int) -> None:
-        self._fade.stop()
-        self._fade.setDuration(ms)
-        self._fade.setStartValue(self.windowOpacity())
-        self._fade.setEndValue(target)
-        self._fade.start()
-
-    def _faded(self) -> None:
-        if self._fade.endValue() == 0.0:
-            self._timer.stop()
-            self.hide()
-
-    def _tick(self) -> None:
-        self._phase = (self._phase + 0.16) % (2 * math.pi)
+    def _tick(self, dt: float) -> None:
+        self._phase = (self._phase + 3.6 * min(dt, motion.MAX_DT)) % (2 * math.pi)
+        self._said_s += dt
+        if self._ticked_s >= 0:
+            self._ticked_s += dt
+            if self._ticked_s >= self.TICK_S:
+                self._there.to(0.0)
+        elif self._text and self._text != self._said and \
+                self._said_s >= (self.HOLD_S if self._said else self.ORBIT_S):
+            self._show_words(self._text)  # (the newest: words that would have stayed shorter than HOLD_S are skipped)
+        for value in (self._there, self._width, self._words, self._check):
+            value.step(dt)
+        self.setWindowOpacity(min(1.0, self._there.value))
+        if self._there.value == 0.0 and self._there.target == 0.0:
+            self._gone()
+            return
         self.update()
+
+    def _pill(self) -> QRectF:
+        """The pill in the window: its end at the circles stays, it opens away from them (and comes a little out of
+        them)."""
+        s, w = self.SHADOW, self._width.value
+        out = 5 * (1 - min(1.0, self._there.value))
+        x = self.width() - s - w + out if self._left else s - out
+        return QRectF(x, s, w, self.H)
 
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        s = self.SHADOW
-        pill = QRectF(s, s, self.width() - 2 * s, self.H)
-        half = self.H / 2
+        pill, half = self._pill(), self.H / 2
         p.setPen(Qt.NoPen)
         for i in range(1, 4):  # a soft shadow, like the bubble's: readable on a light window too
             p.setBrush(QColor(0, 0, 0, 14))
@@ -2251,18 +2895,47 @@ class StatusChip(QWidget):
         p.setPen(QPen(QColor(255, 255, 255, 28), 1))
         p.setBrush(bg)
         p.drawRoundedRect(pill.adjusted(0.5, 0.5, -0.5, -0.5), half, half)
-        c = QPointF(pill.left() + 10 + 7, pill.center().y())
-        p.setPen(QPen(QColor(255, 255, 255, 55), 1.4))
+        self._paint_content(p)
+
+    def _paint_content(self, p: QPainter) -> None:
+        pill, k = self._pill(), min(1.0, self._check.value)
+        full = max(0.0, min(1.0, (pill.width() - self.H) / 24))  # (alone, the orbit sits in the middle)
+        c = QPointF(pill.left() + 14 + 3 * full, pill.center().y())
+        p.setPen(QPen(motion.mix(QColor(255, 255, 255, 55), QColor(self.DONE), k), 1.4))
         p.setBrush(Qt.NoBrush)
-        p.drawEllipse(c, 6, 6)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(self.MOON))
-        p.drawEllipse(QPointF(c.x() + 6 * math.cos(self._phase), c.y() + 6 * math.sin(self._phase)), 2.6, 2.6)
+        p.drawEllipse(c, 6 + 1.5 * k, 6 + 1.5 * k)
+        if k < 0.99:
+            moon = QColor(self.MOON)
+            moon.setAlphaF(1 - motion.smooth(0, 0.6, k))
+            p.setPen(Qt.NoPen)
+            p.setBrush(moon)
+            p.drawEllipse(QPointF(c.x() + 6 * math.cos(self._phase), c.y() + 6 * math.sin(self._phase)), 2.6, 2.6)
+        if k > 0.15:  # the check mark draws itself
+            path, drawn = QPainterPath(QPointF(c.x() - 3.2, c.y() + 0.2)), motion.smooth(0.15, 1, k) * 9.6
+            first, second = min(3.3, drawn), max(0.0, drawn - 3.3)
+            path.lineTo(c.x() - 3.2 + 2.3 * first / 3.3, c.y() + 0.2 + 2.4 * first / 3.3)
+            if second:
+                path.lineTo(c.x() - 0.9 + 4.3 * second / 6.3, c.y() + 2.6 - 4.7 * second / 6.3)
+            p.setPen(QPen(QColor(self.DONE), 1.7, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawPath(path)
+        left = c.x() + 7 + 8
+        room = pill.right() - 6 - left
+        if room <= 0:
+            return
+        p.save()
+        p.setClipRect(QRectF(left - 2, pill.top(), room + 2, self.H))
         p.setFont(self._font)
-        p.setPen(QColor("#E6E8EC"))
-        text = QRectF(c.x() + 7 + 8, pill.top(), pill.right() - 13 - (c.x() + 15), self.H)
-        p.drawText(text, Qt.AlignLeft | Qt.AlignVCenter,
-                   QFontMetricsF(self._font).elidedText(self._text, Qt.ElideRight, text.width() + 1))
+        t, (seen, low) = self._words.value, self._before_look
+        for text, alpha, lift in ((self._before, seen * (1 - motion.smooth(0, 0.45, t)), low - (low + 4) * t),
+                                  (self._said, *self._words_look())):
+            if text and alpha > 0.01:
+                ink = QColor("#E6E8EC")
+                ink.setAlphaF(alpha)
+                p.setPen(ink)
+                width = self._wanted_width(text) - (10 + 14 + 8 + 13)
+                p.drawText(QRectF(left, pill.top() + round(lift), width + 1, self.H), Qt.AlignLeft | Qt.AlignVCenter,
+                           QFontMetricsF(self._font).elidedText(text, Qt.ElideRight, width + 1))
+        p.restore()
 
 
 def _put_on_top(widget: QWidget) -> None:
@@ -2866,18 +3539,19 @@ class SettingsDialog(QDialog):
         size = downloads.size_text(downloads.ITEMS[canary.KEY].size)
         # (the model's name and licence in the text: CC BY asks for it, and a tooltip goes when Claude connects)
         self.second = _OptionRow("S druhým rozpoznávačem", "NVIDIA Canary-1B-v2 (CC BY 4.0) přepíše diktát ještě "
-                                 "jednou, na procesoru a jen v počítači. Claude porovná obě verze a opraví zhruba "
-                                 f"dvakrát víc chyb. Stáhne {size}.", cfg["second_opinion"])
+                                 "jednou, taky na grafice (od 8 GB paměti, jinak na procesoru) a jen v počítači. "
+                                 f"Claude porovná obě verze a opraví zhruba dvakrát víc chyb. Stáhne {size}.",
+                                 cfg["second_opinion"])
         self.second_download = DownloadRow(downloads_, present="")  # shown while it's on and not downloaded
         self.second.toggle.toggled.connect(lambda _: self._show_second())
         self.check.toggle.toggled.connect(lambda _: self._show_second())
         self.check_first = _OptionRow("Vložit až opravený text", "Kde se Whisper a druhý rozpoznávač shodnou, vloží "
-                                      "text hned, jinak počká na Clauda (asi 3 s) a napíše rovnou opravený. Vypnuté: "
+                                      "text hned, jinak počká na Clauda (asi 1 s) a napíše rovnou opravený. Vypnuté: "
                                       "text se vloží hned a oprava se přepíše v okně.", cfg["check_first"])
         transcript.addWidget(self.second)
         transcript.addWidget(self.second_download)
         transcript.addWidget(self.check_first)
-        if not canary.available():  # an Orbit without onnxruntime (built --without-piper)
+        if not canary.available():  # a checkout whose .venv lacks transcribe-cpp (requirements.txt)
             self.second.hide()
         self.live = _OptionRow("Přepisovat už během mluvení", "Dlouhý diktát je hotový skoro hned po puštění, "
                                "občas o chlup méně přesně.", cfg["live_transcribe"])

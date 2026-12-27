@@ -1,5 +1,5 @@
 """whisper_server.py without a model or a graphics card: who listens on the port, the model path for whisper-server,
-control characters, bringing back a server that died.
+control characters, bringing back a server that died, the model pushed out of the graphics card's memory.
 
     .venv\\Scripts\\python.exe -m unittest discover -s tests -p "test_core*.py"
 """
@@ -38,6 +38,13 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200 if self.path == prefix + "/health" else 404)
         self.end_headers()
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        body = b'{"text": " Ahoj."}'
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
     def log_message(self, *a):
         pass
 http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
@@ -163,6 +170,7 @@ class FakeLaunch(unittest.TestCase):
             script = self.tmp / "fake_server.py"
             script.write_text(FAKE_SERVER, encoding="utf-8")
             kw.pop("cwd", None)
+            self.env = kw.get("env")
             return self.real_popen([sys._base_executable, str(script), port, self.delay, prefix], **kw)
 
         subprocess.Popen = popen
@@ -178,6 +186,42 @@ class FakeLaunch(unittest.TestCase):
             server.start("ggml-fake.bin")
             self.assertTrue(server.wait_ready(0))
             self.assertEqual(ws._listeners(server._port), {server._proc.pid})
+        finally:
+            server.stop()
+
+    def test_a_request_and_the_vulkan_switches(self):
+        server = ws.WhisperServer()
+        noted = []
+        server._note_speed = lambda proc, seconds, took: noted.append((proc.pid, seconds, server.busy))
+        saved = os.environ.pop("GGML_VK_DISABLE_GRAPH_OPTIMIZE", None)
+        os.environ["GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"] = "moje"
+        try:
+            server.start("ggml-fake.bin")
+            self.assertEqual(self.env["GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"], "moje")  # the user's own wins
+            self.assertEqual(self.env["GGML_VK_DISABLE_GRAPH_OPTIMIZE"], "1")
+            self.assertNotIn("GGML_VK_DISABLE_GRAPH_OPTIMIZE", os.environ)  # only the server's
+            self.assertEqual(server.transcribe(ws.np.zeros(16000, dtype=ws.np.int16)), " Ahoj.")
+            self.assertEqual((noted, server.busy), ([(server._proc.pid, 1.0, 1)], 0))
+        finally:
+            del os.environ["GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"]
+            if saved is not None:
+                os.environ["GGML_VK_DISABLE_GRAPH_OPTIMIZE"] = saved
+            server.stop()
+
+    def test_a_new_process_after_a_crash_is_not_evicted(self):
+        """The watchdog's restart puts the model back on the card too: left set, it would mean another restart or no
+        more watching until Orbit starts again."""
+        server = ws.WhisperServer()
+        try:
+            server.start("ggml-fake.bin")
+            old = server._proc
+            server.evicted, server._slow = True, 3
+            old.kill()
+            until = time.monotonic() + 15
+            while (server._proc in (old, None) or not server.wait_ready(0)) and time.monotonic() < until:
+                time.sleep(0.05)
+            self.assertIsNot(server._proc, old)
+            self.assertEqual((server.evicted, server._slow), (False, 0))
         finally:
             server.stop()
 
@@ -226,6 +270,75 @@ class FakeLaunch(unittest.TestCase):
         finally:
             server.stop()
             impostor.close()
+
+
+class Evicted(unittest.TestCase):
+    """_note_speed: slow requests in a row and Windows saying the model isn't on the card any more."""
+
+    def setUp(self):
+        self.events, self.asked, self.memory = [], [], (2411, 1820)
+        saved = ws._graphics_mb, ws.threading.Thread
+        ws._graphics_mb = lambda pid: self.asked.append(pid) or self.memory
+        ws.threading.Thread = lambda target, daemon: type("Now", (), {"start": lambda self: target()})()
+        self.addCleanup(lambda: (setattr(ws, "_graphics_mb", saved[0]), setattr(ws.threading, "Thread", saved[1])))
+        self.server = ws.WhisperServer(on_event=lambda kind, text: self.events.append(kind))
+        self.proc = self.server._proc = type("Proc", (), {"pid": 7})()
+        self.server.backend = "gpu"
+
+    def requests(self, *times, seconds=5.0):  # 5 s of speech: 0.6 s expected, 1.2 s is the limit
+        for took in times:
+            self.server._note_speed(self.proc, seconds, took)
+
+    def test_three_in_a_row(self):
+        self.requests(1.5, 1.5, 0.5, 1.5, 1.5)
+        self.assertEqual((self.events, self.asked), ([], []))
+        self.requests(1.5)
+        self.assertEqual((self.events, self.asked, self.server.evicted), (["evicted"], [7], True))
+        self.requests(*[1.5] * 9)  # said once
+        self.assertEqual((self.events, self.asked), (["evicted"], [7]))
+
+    def test_longer_speech_takes_longer(self):
+        self.requests(*[3.5] * 9, seconds=30)
+        self.assertEqual(self.asked, [])
+
+    def test_slow_for_another_reason(self):
+        for memory in ((4032, 164), (90, 3900), None):  # all on the card (a busy PC), integrated graphics, unknown
+            self.memory = memory
+            self.requests(*[4] * 6)
+            self.assertEqual((self.events, self.server.evicted), ([], False), memory)
+        self.server.backend = "cpu"
+        self.asked.clear()
+        self.requests(*[40] * 9)
+        self.assertEqual(self.asked, [])
+
+    def test_not_more_often_than_every_15_minutes(self):
+        self.requests(*[4] * 3)
+        self.server.evicted = False  # started again, and pushed out again right away
+        self.requests(*[4] * 20)
+        self.assertEqual(self.events, ["evicted"])
+        self.server._renewed_at -= ws.RENEW_GAP_S + 1
+        self.requests(4)
+        self.assertEqual(self.events, ["evicted"] * 2)
+        self.server.evicted = False  # it doesn't help here (a card too small for the model): less and less often
+        self.server._renewed_at -= ws.RENEW_GAP_S + 1
+        self.requests(*[4] * 20)
+        self.assertEqual(self.events, ["evicted"] * 2)
+        self.server._renewed_at -= ws.RENEW_GAP_S + 1
+        self.requests(4)
+        self.assertEqual(self.events, ["evicted"] * 3)
+
+    def test_a_start_begins_anew(self):
+        self.requests(*[4] * 3)
+        self.server._start = lambda epoch: None
+        self.server.start("m")
+        self.assertFalse(self.server.evicted)
+
+    def test_windows_counters(self):
+        """This process has no 3D device: no crash, and numbers or nothing."""
+        memory = self.real_memory(os.getpid())
+        self.assertTrue(memory is None or all(0 <= mb < 1000 for mb in memory), memory)
+
+    real_memory = staticmethod(ws._graphics_mb)
 
 
 class Recovery(unittest.TestCase):

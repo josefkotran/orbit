@@ -49,6 +49,7 @@ class Lock(unittest.TestCase):
         self.assertTrue({"piper-tts", "onnxruntime"} <= piper_only)
         self.assertFalse(names & piper_only)
         self.assertTrue({"numpy", "pyside6", "requests", "urllib3", "certifi"} <= names)
+        self.assertTrue({"transcribe-cpp", "transcribe-cpp-native"} <= names)  # the second recognizer runs without Piper
 
     def test_requirement_not_in_lock_stops(self):
         for reqs in (["numpy==9.9.9"], ["something-new==1.0"]):

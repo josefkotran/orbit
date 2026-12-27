@@ -40,6 +40,18 @@ TIMEOUT_MIN_S = 120  # per request; longer audio (and the processor) gets more, 
 RESTART_DELAYS = (1, 5, 20, 60)  # seconds before each try to bring back a server that died
 MAX_DEATHS = 4  # it died this often within DEATHS_WINDOW_S: something is wrong for good, stop trying
 DEATHS_WINDOW_S = 600
+# The model pushed out of the graphics card's memory (_note_speed): requests over SLOW × what this audio needs on a
+# fast card (0.3 s + 0.06 s per second of it: median 0.8× that, never over 2.8× in 180 requests), SLOW_IN_ROW of them,
+# and Windows says at least EVICTED_MB of the server's graphics memory is in the PC's own (164 when all is well)
+SLOW, SLOW_IN_ROW, EVICTED_MB = 2, 3, 400
+RENEW_GAP_S = 15 * 60  # the server isn't started again because of that sooner than this after the last time
+# Two switches of ggml's Vulkan backend (whisper.cpp 1.9.4; they only need to be there, any value turns them on),
+# measured on an RX 9070 XT, 60 dictations: a request 1.56 s -> 0.54 s, the same text 60 times out of 60.
+# - no host-visible VRAM: buffers in the part of the card's memory the processor can write to (ReBAR) make the encoder
+#   ten times slower there (715 -> 73 ms). Integrated graphics aren't affected: for them ggml_vk_create_buffer_device
+#   takes the `uma` branch before it looks at this switch.
+# - no reordering of the graph before every run: a decoder step 10.4 -> 7.9 ms.
+VULKAN_ENV = {"GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM": "1", "GGML_VK_DISABLE_GRAPH_OPTIMIZE": "1"}
 # Readiness is polled this often (the first FAST_POLL_S, then POLL_S): a model loads in ~2 s, a slow poll adds half
 # of its period to the time until the first dictation.
 FAST_POLL_S, POLL_S, FAST_POLL_FOR_S = 0.05, 0.2, 5
@@ -271,6 +283,39 @@ def _listeners(port: int) -> set[int] | None:
     return pids
 
 
+class _PdhItem(ctypes.Structure):  # PDH_FMT_COUNTERVALUE_ITEM_W with a large value
+    _fields_ = [("name", wintypes.LPWSTR), ("status", wintypes.DWORD), ("value", ctypes.c_longlong)]
+
+
+def _graphics_mb(pid: int) -> tuple[int, int] | None:
+    """How much graphics memory a process has (on the card, in the PC's own memory), as the Task Manager counts it;
+    None when Windows doesn't say."""
+    pdh, query, found = ctypes.WinDLL("pdh"), wintypes.HANDLE(), []
+    if pdh.PdhOpenQueryW(None, None, ctypes.byref(query)):
+        return None
+    try:
+        counters = [wintypes.HANDLE(), wintypes.HANDLE()]
+        for counter, name in zip(counters, ("Dedicated Usage", "Shared Usage")):
+            if pdh.PdhAddEnglishCounterW(query, f"\\GPU Process Memory(pid_{pid}_*)\\{name}", None,
+                                         ctypes.byref(counter)):
+                return None
+        if pdh.PdhCollectQueryData(query):
+            return None
+        for counter in counters:
+            size, count = wintypes.DWORD(0), wintypes.DWORD(0)
+            large = 0x400  # PDH_FMT_LARGE
+            pdh.PdhGetFormattedCounterArrayW(counter, large, ctypes.byref(size), ctypes.byref(count), None)
+            items = ctypes.create_string_buffer(size.value)
+            if not size.value or pdh.PdhGetFormattedCounterArrayW(counter, large, ctypes.byref(size),
+                                                                  ctypes.byref(count), items):
+                return None
+            rows = ctypes.cast(items, ctypes.POINTER(_PdhItem))
+            found.append(sum(rows[i].value for i in range(count.value)) >> 20)
+    finally:
+        pdh.PdhCloseQuery(query)
+    return found[0], found[1]
+
+
 def _short_path(path: Path) -> str:
     buf = ctypes.create_unicode_buffer(1024)
     return buf.value if _kernel32.GetShortPathNameW(str(path), buf, len(buf)) else ""
@@ -379,7 +424,8 @@ class _EarlyExit(RuntimeError):
 
 class WhisperServer:
     """on_event(kind, text) comes from worker threads: "backend" (a start finished: "gpu" or "cpu"), "restarting"
-    (it died, a new one is on the way), "restarted", "failed" (it keeps dying: text says so, start() tries again)."""
+    (it died, a new one is on the way), "restarted", "failed" (it keeps dying: text says so, start() tries again),
+    "evicted" (it works, but slowly: start() it again when nobody needs it, see _note_speed)."""
 
     def __init__(self, on_event=None):
         self._proc: subprocess.Popen | None = None
@@ -395,6 +441,10 @@ class WhisperServer:
         self.error: str | None = None
         self.backend = ""  # "gpu" / "cpu" / "" (not known)
         self.device = ""  # the graphics card it runs on
+        self.busy = 0  # transcribe() calls under way (also those waiting for the server)
+        self.evicted = False  # part of the model isn't in the card's memory any more (_note_speed)
+        self._slow = 0  # requests in a row slower than they should be
+        self._renewed_at, self._renew_gap = 0.0, RENEW_GAP_S
         self.on_event = on_event or (lambda kind, text: None)
         # 127.0.0.1 only, never through a proxy from the environment or Windows' settings: the audio stays here
         self._http = requests.Session()
@@ -407,6 +457,7 @@ class WhisperServer:
             self._epoch += 1
             epoch = self._epoch
             self._model, self._no_gpu, self._recovering = model, False, False
+            self.evicted, self._slow = False, 0
             self._deaths.clear()
         self._start(epoch)
 
@@ -444,6 +495,7 @@ class WhisperServer:
                 if epoch != self._epoch or self._proc is not proc:
                     return
                 self.backend, self.device = backend, device
+                self.evicted, self._slow = False, 0  # also after a crash: a new process has its place on the card
                 self._ready.set()
             threading.Thread(target=self._watch, args=(proc, epoch), daemon=True).start()
             log.info("whisper-server připraven (%s)", f"grafika {device}" if backend == "gpu" else
@@ -483,6 +535,7 @@ class WhisperServer:
             SERVER_LOG.parent.mkdir(parents=True, exist_ok=True)
             with open(SERVER_LOG, "wb") as log_file, _quiet_child():  # the child keeps its own handle
                 proc = self._proc = subprocess.Popen(args, cwd=WHISPER_DIR, stdout=log_file, stderr=subprocess.STDOUT,
+                                                     env={**VULKAN_ENV, **os.environ},  # the user's own values win
                                                      creationflags=subprocess.CREATE_NO_WINDOW)
             self._port, self._prefix = port, prefix
             _tie_to_this_process(proc)
@@ -609,9 +662,50 @@ class WhisperServer:
             time.sleep(0.05)
         return False
 
+    def _note_speed(self, proc: subprocess.Popen | None, seconds: float, took: float) -> None:
+        """After every request: when a game, Blender or another model needs the graphics card's memory, Windows moves
+        part of Whisper's into the PC's own, every request takes 3–10× as long and stays that way after the game ends.
+        A new server gets its place on the card back, so that's what "evicted" asks for. The time alone doesn't say
+        why it's slow (a slower card, a busy processor, two requests at once): the memory counters decide."""
+        if self.backend != "gpu" or proc is None:
+            return
+        if took <= SLOW * (0.3 + 0.06 * seconds):
+            self._slow, self._renew_gap = 0, RENEW_GAP_S
+            return
+        self._slow += 1
+        if self._slow < SLOW_IN_ROW or self.evicted or \
+                (self._renewed_at and time.monotonic() - self._renewed_at < self._renew_gap):
+            return
+        self._slow = 0
+
+        def look():  # in a thread: the text is on its way to the window
+            memory = _graphics_mb(proc.pid)
+            if memory is None or memory[1] < EVICTED_MB or memory[0] < EVICTED_MB:  # (graphics without its own memory)
+                return
+            with self._lock:
+                if self._proc is not proc:
+                    return
+                self.evicted = True
+                if self._renewed_at:  # the last time didn't help for long: a card too small for the model
+                    self._renew_gap *= 2
+                self._renewed_at = time.monotonic()
+            log.info("Whisper je pomalý (%.1f s zvuku za %.1f s): grafika odsunula %d MB modelu do paměti počítače, na "
+                     "kartě zbylo %d MB", seconds, took, memory[1], memory[0])
+            self.on_event("evicted", "")
+        threading.Thread(target=look, daemon=True).start()
+
     def transcribe(self, audio: np.ndarray, prompt: str = PROMPT) -> str:
         """Blocking. If the server dies meanwhile, waits for the new one and sends the audio once more. Raises
         RuntimeError with a Czech text."""
+        with self._lock:
+            self.busy += 1
+        try:
+            return self._transcribe(audio, prompt)
+        finally:
+            with self._lock:
+                self.busy -= 1
+
+    def _transcribe(self, audio: np.ndarray, prompt: str) -> str:
         wav, seconds = to_wav(audio), len(audio) / SAMPLE_RATE
         for attempt in range(2):
             port, prefix, proc = self._wait_ready()
@@ -624,6 +718,7 @@ class WhisperServer:
                 if attempt == 0 and self._lost(proc):
                     continue
                 raise RuntimeError("Rozpoznávání řeči neodpovídá.")
+            sent = time.monotonic()
             try:
                 r = self._http.post(
                     f"http://127.0.0.1:{port}{prefix}/inference",
@@ -637,6 +732,10 @@ class WhisperServer:
                         # past the first 30 s window (it came back as "Titulky vytvořil…"). Costs ~3 % speed.
                         "no_timestamps": "false",
                         "prompt": prompt,
+                        # Never "audio_ctx" (a shorter encoder window, tempting for short dictations): whisper.cpp
+                        # rounds it up to 256 for the decoder, which then reads what earlier audio left there, and
+                        # that state stays. After one such request 9 of the next 14 transcripts were different,
+                        # without audio_ctx, until the server was started again (27 Dec, 1.9.4).
                     },
                     timeout=timeout,
                 )
@@ -653,6 +752,7 @@ class WhisperServer:
                 raise RuntimeError(f"Přepis nestihl doběhnout do {timeout} s.") from e
             if r.status_code != 200:
                 raise RuntimeError(f"Rozpoznávání řeči vrátilo chybu {r.status_code}.")
+            self._note_speed(proc, seconds, time.monotonic() - sent)
             try:
                 return str(r.json().get("text", ""))
             except (ValueError, AttributeError) as e:

@@ -46,7 +46,7 @@ nové verze dá `claude_hooks` = true, protože jeho hooky v `~/.claude/settings
 jen nad tím, viz Limity Clauda) a průvodce se mu neukáže (config.json existuje). Od 24. 10. kontrola přepisu
 zapnutá (`check_transcripts`) i s druhým rozpoznávačem Canary (`second_opinion`; noví uživatelé obojí vypnuté)
 a vkládáním až opraveného textu (`check_first`, výchozí zapnuté, Pepa to chtěl po prvním testu), model
-Canary zkopírovaný z měření do `models\canary-1b-v2` (sedí SHA-256); z oprav vyřazená chybně naučená „Naslal jsem →
+Canary od 27. 12. v `models\canary-1b-v2-gguf` (sedí SHA-256); z oprav vyřazená chybně naučená „Naslal jsem →
 Našel jsem“ (viz Učení slovníku) a stejně tak „Daytona git → Commitni a pushni“ (učení ji 24. 10. odpoledne odvodilo
 z „Daytona Git, Pushnitona Git“, Pepa řekl „Dej to na git, pushni to na git“; „Pushnitona Git → Pushni to na git“
 zůstala). Nahrávek se drží 1000 (dřív 30).
@@ -73,6 +73,7 @@ zůstala). Nahrávek se drží 1000 (dřív 30).
 | `app/rewrite.py` | úpravy textu hlasem přes `claude -p` (Ctrl/Shift + klávesa diktování): pokyn + označený text nebo poslední diktát, Claude spuštěný už během mluvení |
 | `app/ducking.py` | hudba a zvuk ostatních programů ztlumené nebo ztišené, dokud je otevřený mikrofon (Core Audio přes ctypes, vlastní vlákno, `<data>/ducked.json` pro návrat po pádu) |
 | `app/ui.py` | `FloatingButton` (mikrofon + panel limitů), `Bubble` (oznámení), `StatusChip` (slovy, co se po puštění klávesy děje), `SettingsDialog` (nastavení), kreslení ikony; společné kusy nastavení a průvodce: `KeyAndMic`, `ClaudeBox`, `DownloadRow`, `scrolling` |
+| `app/motion.py` | pohyb UI: společné hodiny po 16 ms (běží, jen když se něco hýbe), pružiny a přechody barev, přechod panelu ze starého obrázku na nový (`PanelMorph`) |
 | `app/foldfx.py` | animace zbalení do ikonky a rozbalení (`FoldFx`: vlastní průhledné okno nad tlačítkem, propouští myš), jen se zapnutými animacemi Windows |
 | `app/onboarding.py` | průvodce prvním spuštěním (`Wizard`, 6 stránek) a dva pomocníci, které používá i nastavení: `ClaudeConnection` (stav, instalace, přihlášení) a `Downloads` (stahování na pozadí) |
 | `app/claude_setup.py` | Claude Code na tomhle PC (jen stdlib): kde je `claude.exe`, verze, `claude auth status --json`, oficiální instalátor a `claude auth login` ve viditelném okně, nejnovější verze na kanálu a `claude update` na pozadí |
@@ -82,10 +83,10 @@ zůstala). Nahrávek se drží 1000 (dřív 30).
 | `app/claude_settings.py` | Orbitovy záznamy v `settings.json` Claude Code: hooky a stavový řádek, jen té své instalace (podle cesty ke skriptu), atomický zápis, záloha |
 | `app/cc_status.py` | stavový řádek Claude Code (jen stdlib, rychlý): zapíše limity a kontext relace do `<data>/sessions/status/<id>.json`, ukáže původní stavový řádek uživatele (nebo vlastní řádek) |
 | `app/cleanup.py` | `Orbit.pyw --cleanup`: odebere hooky, stavový řádek (vrátí původní) a položku v Run této instalace, vždy skončí 0 |
-| `app/claude_cli.py` | společné volání `claude -p` (bez nástrojů, na předplatném) pro učení slovníku, souhrny artefaktů, úpravy textu a kontrolu přepisu (`Prepared`: proces spuštěný dřív, než je známé zadání, zadání pak jako stream-json); `claude.exe` a prostředí bere z `claude_setup` |
+| `app/claude_cli.py` | společné volání `claude -p` (bez nástrojů, na předplatném) pro učení slovníku, souhrny artefaktů, úpravy textu a kontrolu přepisu (`Prepared`: proces spuštěný dřív, než je známé zadání, zadání pak jako stream-json; `Warm`: jeden trvalý proces pro všechny kontroly přepisu); `claude.exe` a prostředí bere z `claude_setup` |
 | `app/learning.py` | učení slovníku: přepisy z logu + opravy uživatele (`<data>/corrections.json`) → `claude -p` → nová slova a opravy |
-| `app/check.py` | kontrola přepisu: prompt pro Claude Haiku (text, druhý přepis, předchozí diktát), pojistky, že odpověď je oprava (`accept`), co se změnilo (`changes`), `Checker` spuštěný už při stisku (bez Qt) |
-| `app/canary.py` | druhý rozpoznávač pro kontrolu: NVIDIA Canary-1B-v2 (onnx-asr, procesor) ve vlastním procesu s nižší prioritou (`SecondOpinion` → `_worker`), stav modelu (bez Qt) |
+| `app/check.py` | kontrola přepisu: prompt pro Claude Sonnet (text, druhý přepis, očíslované rozdíly, předchozí diktát), odpověď = jen seznam oprav a jeho dosazení s pojistkami (`differences`, `fixed_text`, `_is_fix`), co se změnilo (`changes`), `Checker` a společný proces (`close`, `close_idle`) (bez Qt) |
+| `app/canary.py` | druhý rozpoznávač pro kontrolu: NVIDIA Canary-1B-v2 (transcribe.cpp na grafice, jinak procesor) ve vlastním procesu (`SecondOpinion` → `_worker`), stav modelu (bez Qt) |
 | `app/artifacts.py` | předčítání artefaktů: záznam od hooku → text stránky → souhrn 7 vět od Clauda |
 | `app/sessions.py` | přehled relací Claude Code: stav z hook souborů, kontext ze stavového řádku (jinak odhad z přepisu), režim oprávnění, příkazy na pozadí (`shells.py`), přepnutí okna |
 | `app/tasks.py` | vlastní úkoly uživatele (poznámky): `tasks.json` v datové složce, co nabídnout ke spuštění, zadání pro relaci, spuštění relace v samostatném procesu (bez Qt) |
@@ -107,21 +108,20 @@ zůstala). Nahrávek se drží 1000 (dřív 30).
 | `app/winutil.py` | jedna instance (mutex), AppUserModelID, spouštění s Windows (registry), pípání a zvuky bublin |
 | `whisper/` | `whisper-server.exe` a co potřebuje: od 3. 10. (commit 0f7a5c2) build pro jakékoli PC (`GGML_BACKEND_DL`, 76 MB), vedle exe `ggml-*.dll` (Vulkan a varianty CPU); Orbit umí i starý build (jeden exe s Vulkanem, 59 MB). Z něj je `whisper\` v instalátoru. Licence whisper.cpp |
 | `app/voice.py` | lokální české hlasy Piper (Jirka, Kasandra) pro předčítání místo Jakuba; Piper běží ve vlastním procesu (`_worker`) |
-| `models/` | `ggml-large-v3.bin` (3,1 GB), `ggml-large-v3-turbo.bin` (1,6 GB), `piper/` (hlasy Piperu), `canary-1b-v2/` (druhý rozpoznávač, 4 GB, jen když je zapnutý) – nejsou v gitu ani v instalátoru, stahují se (`downloads.py`); rozestažené jako `*.part` |
+| `models/` | `ggml-large-v3.bin` (3,1 GB), `ggml-large-v3-turbo.bin` (1,6 GB), `piper/` (hlasy Piperu), `canary-1b-v2-gguf/` (druhý rozpoznávač, 1,1 GB, jen když je zapnutý; starý ONNX `canary-1b-v2/`, 4 GB, od 27. 12. nic nepoužívá) – nejsou v gitu ani v instalátoru, stahují se (`downloads.py`); rozestažené jako `*.part` |
 | `recordings/` | posledních 1000 nahrávek (`.wav` + `.txt` s přepisem, asi 250 MB; do 24. 10. jen 30), když je zapnuté ukládání – nejsou v gitu |
 | `orbit.log` | log aplikace včetně přepisů (jen se zapnutým učením slovníku) a časů – první místo, kam se dívat; řeč agenta, předčítání a adresy jen jako délky (`ORBIT_DEBUG=1` i s texty); vedle něj `whisper-server.log` a `crash.log` (pád v nativním kódu) |
 | `whisper-next/` | jen výstup `build_whisper.py` (nová verze whisper.cpp), pak nahradí `whisper\`; 13. 10. neexistovala |
 | `build/` | `build_whisper.py` (whisper-server přes portable MSYS2), `build_installer.py` (balíček + Inno Setup), `verify_bundle.py` (kontrola balíčku jeho vlastním Pythonem), `eval_dictation.py` (přesnost na vlastním hlase: diktáty opravené v historii), `README.md`; `cache/`, `tools/`, `dist/`, `output/` nejsou v gitu |
 | `installer/` | `orbit.iss` (Inno Setup) a texty licencí GPL/LGPL, které jdou do instalace |
-| `tests/` | testy (stdlib `unittest`, od 7. 10.): `test_core_*` (přepis, Piper, klávesa, vkládání, config, povely a opravy, historie, oblíbené složky, Autopilot, kontrola přepisu, Canary a ořez ticha), `test_claude_*` (nástroje agenta, hledání programů), `test_dist_*` (build, instalátor), `test_ui_*` (potvrzování agenta, překreslování, relace, „Smaž to“ a úpravy na falešném textovém poli, plusko a jeho okna, tlačítko reproduktoru a předpověď limitu, verze a aktualizace Claude Code, hluchý mikrofon, Autopilot, zbalení a jeho animace, tlačítko za okny jiných programů, diktát do okna pod myší, kontrola přepisu na falešném textovém poli, pilulka „Přepisuji…“ vedle tlačítka); viz Spuštění |
+| `tests/` | testy (stdlib `unittest`, od 7. 10.): `test_core_*` (přepis, Piper, klávesa, vkládání, config, povely a opravy, historie, oblíbené složky, Autopilot, kontrola přepisu, Canary a ořez ticha), `test_claude_*` (nástroje agenta, hledání programů), `test_dist_*` (build, instalátor), `test_ui_*` (potvrzování agenta, překreslování, relace, „Smaž to“ a úpravy na falešném textovém poli, plusko a jeho okna, tlačítko reproduktoru a předpověď limitu, verze a aktualizace Claude Code, hluchý mikrofon, Autopilot, zbalení a jeho animace, pohyb tlačítka, panelu, pilulky a bublin, tlačítko za okny jiných programů, diktát do okna pod myší, kontrola přepisu na falešném textovém poli, pilulka „Přepisuji…“ vedle tlačítka); viz Spuštění |
 | `THIRD_PARTY_NOTICES.md` | licence všeho, co instalátor nese nebo Orbit stahuje |
 | `web/` | stránka https://orbit.easya.cz se stažením instalátoru a její vlastní statistiky návštěv (`/admin/`, PHP v `site/api`, `site/lib`, `site/admin`), `publish.py` ji sestaví a nahraje (viz `web/README.md`) |
 | `video/` | úvodní video webu v Remotionu, hotové soubory jdou do `web/site/assets/video` (viz `video/README.md`) |
 | `mods/` | mody pro Claude Code: `orbit-mozek` (panel `/mozek`, limity, zastavení příkazů, zadání z Autopilota) a `orbit-ukoly` (úkol z Poznámek v jeho relaci), viz `mods/README.md`; `.claude-plugin/marketplace.json` v kořeni z repozitáře dělá marketplace `orbit` |
 
-Závislosti: PySide6, sounddevice, numpy, pynput, requests, piper-tts s onnxruntime, onnx-asr (`requirements.txt`; Piper
-je volitelný, Orbit bez něj jen nenabízí hlasy Piperu; onnx-asr spouští na onnxruntime druhý rozpoznávač Canary, bez
-onnxruntime se nenabízí). Venv je `.venv` (vznikl ještě ve staré
+Závislosti: PySide6, sounddevice, numpy, pynput, requests, piper-tts s onnxruntime, transcribe-cpp (`requirements.txt`; Piper
+je volitelný, Orbit bez něj jen nenabízí hlasy Piperu; transcribe-cpp spouští druhý rozpoznávač Canary). Venv je `.venv` (vznikl ještě ve staré
 složce `diktovani`, řádek `command` v `pyvenv.cfg` je proto zastaralý, ale nevadí to).
 
 ## Klíčová rozhodnutí a proč
@@ -168,6 +168,9 @@ složce `diktovani`, řádek `command` v `pyvenv.cfg` je proto zastaralý, ale n
   procesoru (build, render, agenti) to přepis brzdilo. Párové A/B na large-v3 s PC na 100 %: 1 vlákno = 0,68× času
   4 vláken (25,5 s řeči 17,9 → 10,2 s), text stejný (0/277 slov rozdílných); na klidném PC je asi o 4 % pomalejší.
   Na procesoru dál všechna fyzická jádra.
+- **Přepínače Vulkanu** (od 27. 12., `whisper_server.VULKAN_ENV`): server dostává v prostředí `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` a `GGML_VK_DISABLE_GRAPH_OPTIMIZE=1` (hodnota z prostředí uživatele má přednost, ggml ale zkouší jen to, jestli proměnná existuje, takže i „0“ zapíná). Proč: buffery v části paměti karty, do které vidí procesor (ReBAR), zpomalovaly enkodér na RX 9070 XT desetkrát (715 → 73 ms), přerovnávání grafu před každým během krok dekodéru (10,4 → 7,9 ms). Požadavek 1,56 → 0,54 s (medián 60 diktátů), text stejný 60/60. Integrovaných grafik se první přepínač netýká: `ggml_vk_create_buffer_device` jde u nich větví `uma` dřív, než se na něj podívá (ověřeno ve zdrojáku 1.9.4). Druhý platí i pro ně, tam neměřeno. Úplně první požadavek po prvním startu trval jednou 3,6 s (5 s řeči), další starty už ne.
+- **`audio_ctx` nikdy neposílat** (kratší okno enkodéru, u krátkých diktátů láká): whisper.cpp ho pro dekodér zaokrouhlí na 256 a ten pak čte zbytky předchozího zvuku. Po jediném takovém požadavku se změnilo 9 z dalších 14 přepisů, i když ho už neměly, až do restartu serveru.
+- **Model odsunutý z paměti grafiky** (od 27. 12., `WhisperServer._note_speed`, `Dictation._renew_server`): když si paměť karty vezme hra, Blender nebo jiný model, Windows přesune část Whisperu do paměti počítače, přepis je 3–10× pomalejší a zůstane tak i potom (27. 12. to tak měl Pepův běžící Orbit: 2410 MB na kartě, 1819 MB mimo, ačkoli karta byla skoro prázdná; správně je 4032 a 164). Tři požadavky za sebou delší než 2 × (0,3 s + 0,06 s na sekundu zvuku) a počitadla Windows (`GPU Process Memory`, přes `pdh.dll`, `_graphics_mb`: první čtení 0,3 s, ve vlastním vlákně) aspoň 400 MB mimo kartu = server se spustí znovu (~2 s). Jen když se nic nenahrává, nečeká ani nepřepisuje (jinak další pokus za 10 s), nejvýš jednou za 15 min; když to nepomáhá (karta na model nestačí), mezera se zdvojnásobuje. Jen řádek v logu, bez bubliny; diktát řečený mezitím počká. Samotný čas nestačí: pomalá může být i slabší karta nebo vytížený procesor, proto rozhoduje paměť. Neověřeno: skutečné odsunutí hrou s novým serverem.
 - Server se spouští s `SetErrorMode` (bez systémových oken, dítě ho dědí): chybějící DLL nebo pád ho ukončí potichu
   místo okna Windows, které by ho drželo naživu. Kód ukončení se přeloží do češtiny (`exit_text`: 0xC0000135
   chybí DLL, 0xC000001D procesor nezná instrukce…), do logu jde i konec `whisper-server.log`.
@@ -266,7 +269,7 @@ po normalizaci (malá písmena, bez interpunkce), přes `whisper-server` na RX 9
 | mikr/whisper-large-v3-czech-cv13 (q5_0 od icoach) | 11,30 % | 4,75 % | 1,87 s |
 
 Závěry: prompt přesnost neovlivní (nechává se kvůli slovníku), kvantizace ani greedy na Vulkanu nezrychlí,
-doladěný český model je horší (smazán). Latence large-v3 podle délky nahrávky: 2 s → 0,9 s, 4,5 s → 1,4 s,
+doladěný český model je horší (smazán). Latence large-v3 podle délky nahrávky (bez přepínačů Vulkanu z 27. 12., s nimi asi třetina): 2 s → 0,9 s, 4,5 s → 1,4 s,
 10 s → 1,9 s (turbo 0,2–0,35 s). S turbem měl Pepa chyby typu „rozpozdává“, „pozdal“, „vypolišovat“; na testovací
 řeči je large-v3 napsal správně. Přidání ticha na začátek nahrávky nepomáhá (ověřeno).
 
@@ -304,12 +307,13 @@ jako výš. Párové srovnání s bootstrapem (95% interval rozdílu WER):
   špatně („údole“ → „URL“, „Čtyrkunech“ → „Čtvrtek“) a 3 z 30 odpovědí nesmysl, i když trvá jen 1,2 s (medián,
   52 tokenů/s) a 7,4 GB grafiky.
 - Canary na grafice přes DirectML (onnxruntime-directml): enkodér istupakova na DML padá, export Masterx/canary-1b-v2-onnx
-  (TorchScript) běží, ale dekodér na DML je pomalejší než na procesoru (2–5 s na větu). Proto procesor.
+  (TorchScript) běží, ale dekodér na DML je pomalejší než na procesoru (2–5 s na větu). Proto do 27. 12. procesor, od té
+  doby transcribe.cpp s Vulkanem (viz Kontrola přepisu).
 - Měřicí skripty a výsledky jsou v scratchpadu relace (ne v gitu); osobní měření na Pepově hlase půjde až s opravami
   v historii (`build/eval_dictation.py`).
 
 ### Kontrola přepisu (od 24. 10., `check_transcripts`, `second_opinion`; `app/check.py`, `app/canary.py`)
-- Pepa: „všechno uprav jak říkáš, ať je to 10/10“. Po vložení diktátu Claude Haiku přečte jeho text (s druhým
+- Pepa: „všechno uprav jak říkáš, ať je to 10/10“. Po vložení diktátu Claude (od 27. 12. Sonnet, předtím Haiku) přečte jeho text (s druhým
   přepisem z Canary, předchozím diktátem do stejného místa a jménem programu) a opraví jen slova, která Whisper
   špatně slyšel; Orbit je v okně přepíše (`Dictation._checked` → `_retype`: Backspace k prvnímu rozdílu, i přes
   diktáty napsané po něm, a zbytek znovu), jen když je to bezpečné jako u „Smaž to“ (stejné okno, od vložení žádná
@@ -326,7 +330,7 @@ jako výš. Párové srovnání s bootstrapem (95% interval rozdílu WER):
   hotové, `Dictation._precheck` je porovná (`check.same_words`: stejná slova bez ohledu na velikost písmen
   a interpunkci, diakritika se počítá). **Shodnou se** (u čistě řečených vět skoro vždy; v Pepově testu 3 ze 6) =
   text jde do okna hned a kontrola běží po vložení jako dřív (oprava, kterou by našla, je pak vzácná). **Liší se**
-  (tam bývají chyby Whisperu) = Orbit počká na Clauda (`PRECHECK_WAIT_S` 8 s) a do okna jde rovnou opravený text
+  (tam bývají chyby Whisperu) = Orbit počká na Clauda (`PRECHECK_WAIT_S` 4 s, do 27. 12. 8 s) a do okna jde rovnou opravený text
   (historie: `unchecked` = text Whisperu, tichá bublina „Opraveno: … Klikni sem a vrátím, co napsal Whisper“,
   `_tell_fixed`). Nestihne-li to Claude, jde do okna text Whisperu (`Take.late`) a oprava se přepíše po příchodu
   (`_checked`). Diktáty a povely řečené mezitím čekají za ním (`_held_takes`, `_release_held`), pořadí v okně
@@ -336,53 +340,55 @@ jako výš. Párové srovnání s bootstrapem (95% interval rozdílu WER):
   přemýšlí), a textem fáze (`ui.StatusChip`, `FloatingButton.set_status`, text dává `Dictation.refresh`):
   „Přepisuji…“ (Whisper a Canary), „Claude kontroluje přepis…“ (rozpoznávače se liší a čeká se na Clauda:
   `Take.asking`, signál `Bridge.asking` z `_precheck`), „Přepisuji pokyn…“ a „Claude upravuje text…“ (úpravy hlasem).
-  Kontrola po vložení (rozpoznávače se shodly) ji nemá: na nic se nečeká. Ukáže se až po 300 ms (`DELAY_MS`, rychlý
-  přepis by jen bliknul), na straně ke středu obrazovky, svisle na středu kruhů (i u zbalené ikonky), jde s tlačítkem
+  Kontrola po vložení (rozpoznávače se shodly) ji nemá: na nic se nečeká. Ukáže se až 450 ms po zavření
+  mikrofonu (`DELAY_MS`), nejdřív jen dráha s měsíčkem, po 0,3 s slova, a s textem v okně se dráha uzavře ve fajfku
+  (viz Pohyb); na straně ke středu obrazovky, svisle na středu kruhů (i u zbalené ikonky), jde s tlačítkem
   a mizí s ním. Je pod kartou bubliny (`GAP` = ocásek bubliny, nejvýš tak široká jako bublina) a bublinu, která už
   je vidět, vrátí nad sebe (`_put_on_top`, bez aktivace): starší „Opraveno…“ nepřekryje. Okno nebere fokus ani myš.
   Barva mikrofonu se neměnila. Tooltip tlačítka a ikony v oznamovací oblasti při kontrole vysvětluje proč. Testy
   `tests/test_ui_status.py`, fáze v `tests/test_ui_check.py`. Neověřeno: jak to Pepa vidí při skutečném diktátu.
-- **Rychlost:** přepis je v logu 0,5–1,6 s po puštění; kontrola (Haiku přes `claude -p`, proces spuštěný už při
-  stisku klávesy, `Take.checker`) trvá 2,3–5 s, v Pepově prvním testu 2,3–5,0 s. S vypnutým `check_first` se text
-  vkládá hned a oprava přijde ~3–5 s po puštění; „Odešli“ pak Enterem počká na opravu (nejvýš `CHECK_SEND_WAIT_MS`
-  12 s, `_release_key`), ať odejde opravený text. Pepa „Odešli“ za 377 diktátů nepoužil.
-- **Proč Haiku:** rychlejší a opatrnější. Sonnet opraví o něco víc (známé chyby 32/54 proti 23/54, FLEURS 4,47 %
-  proti 4,73 %), ale „opravuje“ i to, co Pepa opravdu řekl („Založte“ → „Založ“, „Otevřu“ → „Otevři“). Claude
-  dostává jen text (souhlas jako u učení slovníku, noví uživatelé vypnuté), zvuk nikdy; v logu jen počet změn
-  (slova jen se zapnutým učením slovníku).
-- **Kolik to stojí** (měřeno 24. 10. skutečným Orbitovým příkazem na 8 Pepových diktátech, `usage` z události
-  `result`): vstup 2 060–2 380 tokenů, z toho 1 341 z mezipaměti (začátek, který přidává Claude Code) a 386–1 033
-  nově do hodinové mezipaměti (system prompt se slovníkem a diktát; system prompt mezipaměť zpravidla nezasáhne);
-  výstup 116–661 tokenů, z toho 0–511 přemýšlení (Haiku 5.5 bez `--effort`). Celkem ~2 400–3 000 tokenů, podle ceníku
-  API 0,0002–0,00055 $ (průměr ~0,0003 $), 3,1–5,2 s. Kontroluje se každý diktát aspoň o 2 slovech (i ten, kde se
-  rozpoznávače shodly, jen po vložení), povely, úpravy a agent ne; proces spuštěný při stisku a zrušený (povel)
-  dotaz na model nepošle. Pepa (~24 diktátů denně) tak ~60 tis. tokenů Haiku denně, ~0,01 $ podle API: v limitech
-  Max 20x neznatelné. Nevyzkoušeno: `--effort low` (přemýšlení je skoro polovina výstupu a zdržuje; přesnost by se
-  musela změřit znovu).
+- **Proč tak rychle** (27. 12., Pepa: „opravdu dlouho trvá, než se to dostane k tobě do konverzace“): od 24. 10. do
+  27. 12. šel text do okna za 5,6 s od puštění (medián 140 diktátů, které čekaly na Clauda, p90 8 s), z toho Whisper
+  1,1 s a Claude 3,7 s; v 77 ze 140 případů se nakonec nic nezměnilo. Zrychlilo se všechno po cestě: Whisper (Přepínače
+  Vulkanu), Canary na grafice a sama kontrola. „Odešli“ dál čeká s Enterem na opravu (nejvýš `CHECK_SEND_WAIT_MS` 12 s,
+  `_release_key`). Claude dostává jen text (souhlas jako u učení slovníku, noví uživatelé vypnuté), zvuk nikdy; v logu
+  jen počet změn (slova jen se zapnutým učením slovníku). Kontroluje se každý diktát aspoň o 2 slovech, povely, úpravy
+  a agent ne.
+- **Rychlá kontrola** (od 27. 12.): místo celého textu od Haiku jen seznam oprav od Sonnetu (`--effort low`). Orbit očísluje místa, kde se Whisper a Canary liší (`check.differences`), Claude vrátí `[[číslo, "správně"], ["špatně", "správně"]]`, nebo `[]`, a Orbit to dosadí (`check.fixed_text`). Proč je to rychlé: odpověď má 14 tokenů (medián); bez `--json-schema`, které dělalo z odpovědi volání nástroje a model před ním skoro vždy přemýšlel (72 ze 74); Sonnet na tomhle úsilí ve dvou třetinách případů nepřemýšlí (Haiku 5.5 přemýšlení vypnout nejde); seznam se bere z proudu, jakmile je celý; a jeden proces odpovídá na všechny diktáty.
+- **Jeden trvalý proces** (`claude_cli.Warm`): start (1,5 s) ani ukončení (0,5–1,1 s) se nečeká. Po každé odpovědi `/clear` (~0,05 s), které začne konverzaci s novým `session_id`: události starší konverzace se přeskočí a po chybě nebo zpoždění se proces ukončí, takže odpověď nikdy nepřijde k jiné otázce. Selhání do 1,5 s (spojení za tu dobu umřelo) = jeden pokus s novým procesem; „nepřihlášený“ od čerstvého procesu se neopakuje. `start()` běží při stisku na vlákně UI a na otázku nečeká (0,1–0,5 ms). Končí po 30 min bez diktátu (~240 MB paměti), při vypnutí kontroly, odpojení Clauda a s Orbitem (Job object); jiné jméno, „O mně“ nebo slovník = nový proces.
+- **Pojistky** (`check._is_fix`, místo `check.accept` na celý text): každá oprava zvlášť. Musí mít aspoň polovinu písmen společnou s tím, co na tom místě napsal jeden z rozpoznávačů, být nejvýš o 4 slova delší, číslice zůstanou číslicemi, žádné řídicí znaky, místo se zalomením („nový řádek“) se nepřepisuje. Neznámé číslo nebo fráze, která v textu není, se vynechá, ostatní opravy platí. Oprava nesmí otočit zápor (`_turned`: „Nepiš“ → „Napiš“ přišlo ve 2 z 5 měření, „jde“ → „nejde“; zůstane, co slyšel Whisper) ani přidat znaky příkazové řádky (`SHELL`: `|<>;&$` a zpětný apostrof). Obojí ověřeno na 160 správných zněních známých oprav (žádné neodmítnuté) a 382 skutečných změnách od Clauda (odmítnutá jen „Nepiš“ → „Napiš“).
+- **Kvalita, měřeno 27. 12.** na 148 Pepových diktátech, kde se rozpoznávače liší (112 známých chyb, vzor posuzoval jeden
+  bot čtením, bez zvuku): Haiku do té doby (jeden běh) opravilo 70, 7 špatně, 5 slov poškodilo, 2,4 s a k tomu
+  0,5–1,1 s čekání na konec procesu. Sonnet se seznamem oprav, tři běhy: 87 / 68 / 76 opraveno, 0 / 3 / 5 špatně,
+  1 / 3 / 7 poškozeno, medián 0,75–0,80 s, p90 1,0–1,9 s. Opraví tedy zhruba stejně a plete méně, hlavní zisk je
+  rychlost; jeden běh nic neznamená, výsledky kolísají. `--effort medium` (dva běhy 83 / 75, p90 2,0–2,5 s) lepší být
+  může, ale rozdíl je v rámci kolísání. Zkoušeno a zamítnuto: Haiku s kratší odpovědí (víc poškozených slov), Haiku 4.5
+  bez přemýšlení (0,7 s, špatných oprav víc), Sonnet s pokynem nepřemýšlet (opravil méně), ptát se bez textu Canary
+  (Haiku pak našlo 33 místo 83 z 98 oprav) a vkládat neopravený text a opravit ho v poli Claude Code přes mod
+  (prototyp fungoval, ale Pepa chce rovnou správný text; Enter navíc mačká medián 1,5 s po vložení).
+- **Zkoušeno: nečekat, kde na rozdílu nezáleží** (slova mimo český slovník Windows jako podezřelá): čekání 75 % → 27 %,
+  jenže na 30 odložených diktátech pustilo 2 z 8 oprav (dnešní pravidlo 1). S kontrolou za 0,8 s to za chyby navíc
+  nestojí, dál se čeká na každý rozdíl.
+- **Cena:** ~0,004 $ na diktát podle ceníku API (Haiku 0,0003 $), u Pepy ~0,09 $ denně, v rámci předplatného.
+- **Na co se čeká před vložením** (od 27. 12.): na Canary jen `SecondOpinion.grace_s` od chvíle, kdy je hotový Whisper (na kartě 0,7 s, na procesoru 3 s), pak se Claude ptá bez něj; na Clauda nejvýš 4 s (`PRECHECK_WAIT_S`), pozdější oprava se přepíše v okně jako dřív. Po vložení platí dál 10 s od puštění.
+- **Chyba kontroly nikdy nezadrží diktát** (našel nezávislý bot 27. 12.): výjimka v `_precheck` dřív nechala diktát
+  a všechny další v `_held_takes` až do restartu; teď jde text do okna nezkontrolovaný (`_dictated`, `safely`,
+  `_prechecked` s `finally`), `_release_held` pokračuje i po chybě jednoho a stopu (`trail`) pak smaže. 580 náhodných
+  průběhů (i s vyvolanými výjimkami) bez ztraceného, zdvojeného nebo přehozeného diktátu.
+- **Kolik co trvalo** je v logu po každém vloženém diktátu: „Diktát je v okně 1.55 s po puštění klávesy (Whisper 0.49 s, čekání na Canary 0.00 s, na Clauda 0.80 s; 7.0 s zvuku)“, bez textu. Do součtu chybí 0,25 s dojezdu nahrávky a čekání za předchozím diktátem. Řádek „Přepis …“ se nezměnil, čte ho učení slovníku.
+- **Ověřeno 27. 12.:** celý `Dictation` bez okna se skutečným whisper-serverem a Pepovými nahrávkami (3–20 s), Claude nahrazený (0,8 s) a Canary taky (0,1 s): puštění → text v okně medián 1,65 s, nejvýš 2,05 s (druhý běh 1,76 a 2,27 s). Spojená verze i se skutečným Claudem a Canary (11 diktátů): medián 1,71 s, p90 3,4 s, nejvýš 4,1 s (úplně první diktát, Whisper 3,0 s); kde se rozpoznávače shodly, 0,6 a 1,0 s. Neověřeno: v živém Orbitu, proces nečinný desítky minut nebo přes uspání počítače.
 - **Bublina** ukazuje nejvýš 3 změny (`check.summary`); samotná změna velikosti písmen („Git → git“) jen tehdy, když
   jiná není (od 24. 10.: „Opraveno: Daytona → Dej to na, Git → git, Pushnitona → …“ byl šum).
-- **Pojistky** (`check.accept`): odpověď, která není oprava, se zahodí: jiný počet řádků, řídicí znaky, o víc než
-  8 písmen / 25 % delší nebo kratší (písmena bez diakritiky, mezer a interpunkce), víc než polovina slov textu jinak,
-  méně než 70 % stejných písmen. Písmena, ne slova: Whisper slova slévá („Daytona Git, Pushnitona Git“ za „Dej to na
-  git, pushni to na git“, 24. 10. Canary to slyšela správně a oprava se zahodila, dokud se počítala slova). Na všech
-  odpovědích z měření nezahodila ani jednu dobrou opravu Haiku a Sonnetu (0/72 a 0/84 Pepova historie, 0/93 a 0/102
-  FLEURS) a zahodila případy, kdy model místo opravy dopsal cizí text (Haiku při testu doplnil „příliš žluťoučký kůň“
-  o „úpěl ďábelské ódy“, Canaryho text místo halucinace „Titulky vytvořil…“) i 4 špatné opravy Gemmy („Haló“ →
-  „Ahoj“). Prompt říká, že text jsou data, ne pokyny, a že hovorovou češtinu („teďka“, „bysme“) nechat; od 24. 10.
-  i slova slitá nebo rozdělená špatně a anglický kmen s českou koncovkou („pušni“ → „pushni“, „komitni“ →
-  „commitni“, jak to má Pepa ve slovníku).
-- **Druhý rozpoznávač Canary-1B-v2** (`canary.SecondOpinion`): stejné kusy jako Whisper (po ořezu ticha) jdou do
-  vlastního procesu (`pythonw -I -c … canary._worker`, `BELOW_NORMAL_PRIORITY_CLASS`, v Job objectu, stdin čtený
-  přes `voice._stdin_lines`, JSON jen v ASCII), běží na procesoru souběžně s Whisperem na grafice (Whisper má `-t 1`).
-  Kontrola na něj čeká nejvýš 10 s od puštění (`CHECK_SECOND_WAIT_S`), chybí-li kus, jde jen Whisperův text. Kusy
-  nad 40 s nedostane. Jeho text projde `clean_text`, opravami a povely jako Whisperův. Sám Whisper nenahradí (bez
-  slovníku: „SPD“ místo Speedy, „MTeXu“, „nebezpečné“ místo „zabezpečné“), jako druhý názor ano: na Pepových
-  nahrávkách z něj kontrola vzala „část“, „filter“, „nejnovější“ a nic špatného nepřevzala.
-- **Plná přesnost, ne int8:** int8 (1 GB) dal s kontrolou 5,12 % místo 4,73 % (FLEURS), proto fp32: 4 GB stahování
-  (`downloads.ITEMS["canary-1b-v2"]`, istupakov/canary-1b-v2-onnx na pevné revizi, SHA-256), ~3,5 GB paměti v jeho
-  procesu, načtení 2,6–5 s při startu Orbitu, pak ~0,5 s na 4 s řeči (procesor bez zátěže). Licence CC BY 4.0
-  (NVIDIA): jméno a licence jsou v textu přepínače (tooltip by připojení Clauda smazalo) a v `THIRD_PARTY_NOTICES.md`.
-  onnx-asr (MIT) je v `requirements.txt` a v zámku balíčků; bez onnxruntime (`--without-piper`) se nenabízí.
+- **Druhý rozpoznávač Canary-1B-v2 na grafice** (`canary.SecondOpinion`, od 27. 12.; předtím ONNX na procesoru): stejné kusy jako Whisper (po ořezu ticha) jdou do vlastního procesu (`pythonw -I -c … canary._worker`, v Job objectu, stdin čtený přes `voice._stdin_lines`, JSON jen v ASCII), který je přes **transcribe.cpp 0.6.0** (MIT, ggml s Vulkanem jako whisper.cpp) přepisuje na stejné kartě vedle Whisperu. Proč: na procesoru na něj text na vytíženém PC čekal (medián 0,13 s, p90 0,9 s, nejvýš 5,2 s po Whisperu) a jeho 8 vláken Whisper zpomalovalo 1,24×. Na grafice hotový dřív než Whisper: na 40 Pepových nahrávkách medián 0,54–0,64 s proti 1,18–1,29 s, později ani jednou (v měření před tím 0 ze 169), sám 0,08 s na kus. Whisper nezpomaluje (1,01×). Kusy nad 40 s nedostane. Jeho text projde `clean_text`, opravami a povely jako Whisperův. Sám Whisper nenahradí (bez slovníku: „SPD“ místo Speedy, „MTeXu“, „nebezpečné“ místo „zabezpečné“), jako druhý názor ano.
+- **Kde běží** (`canary.pick_backend`): grafika s Vulkanem a aspoň 7,5 GiB paměti („8 GB“ karta; Whisper large-v3 bere 3,7 GB, Canary 1,3 GB), jinak procesor (stejný soubor, fyzická jádra, nejvýš 8, nižší priorita; vedle Whisperu na klidném PC medián 0,65 s, na PC na 100 % p90 8,5 s). `grace_s` = jak dlouho smí text pro okno čekat na Canary, když už je Whisper hotový: 0,7 s na grafice, 3 s na procesoru. Po dvou pádech za sebou na grafice jede dál na procesoru (do restartu Orbitu), po čtyřech se už nespouští; proces, který vydržel 10 min (`HEALTHY_S`), počítání vynuluje, aby ho aktualizace ovladače jednou za čas neodsunuly na procesor.
+- **Zaseknutý ovladač nikoho nezdrží**: ggml čeká na kartu bez limitu. Do procesu proto zapisuje vlastní vlákno z fronty (`_write`; 40 s zvuku = 1,7 MB, víc, než se vejde do roury, a `close()` běží ve vlákně UI: pod zámkem by Orbit stál 30 s, teď 0,4 ms). Kus bez odpovědi do 30 s proces na grafice zabije a hned se spustí nový (~2 s). Ztracená karta (`BackendError`, `OutOfMemory`) by vracela chybu už pořád, proto se proces sám ukončí.
+- **Protokol má vlastní rouru**: nativní knihovna umí psát do stdout (`printf` v ggml), půl řádku by rozbilo odpověď. Worker si proto stdout zkopíruje pro sebe a zbytek (fd 1 i `SetStdHandle`) přesměruje na stderr, který Orbit jen loguje (řádky s cestami na úrovni debug). Zahřátí při startu (`WARM_UP_S`, šum 0,5–30 s): ovladač pro každou novou velikost vstupu překládá shadery, poprvé až 2 s. `VK_LOADER_LAYERS_DISABLE=~implicit~` drží překryvy (Steam, OBS) mimo proces.
+- **8 bitů stačí**: `canary-1b-v2-Q8_0.gguf` (1,1 GB, handy-computer/canary-1b-v2-gguf na pevné revizi, SHA-256, `downloads.ITEMS["canary-1b-v2-gguf"]`) má na FLEURS 8,99 % proti 9,03 % plné přesnosti (121 vět, rozdíl −0,05; −0,51 … +0,42), F16 není lepší ani rychlejší a Claude s jeho textem našel 77 z 98 známých oprav (s ONNX 74). To neodporuje měření z 24. 10., kde int8 v ONNX kontrolu zhoršil (5,12 % proti 4,73 %): jiná kvantizace. Kontrola s Haiku na celém FLEURS se s Q8_0 neměřila. Bez Canary by se neobešla: z 98 oprav by našla jen 33.
+- Kdo měl starý model, tomu se nový stáhne sám (`_apply_check_setting`), do té doby se kontroluje jen Whisperův text. Starou složku `models\canary-1b-v2` (4 GB ONNX) Orbit nikdy nemaže.
+- **Balíčky** `transcribe-cpp` a `transcribe-cpp-native` z PyPI jsou opravdu projektu handy-computer/transcribe.cpp (podepsané attestation z jeho `publish.yml` pro tag v0.6.0, DLL bajt po bajtu stejné jako v jeho vydání na GitHubu; ověřeno 27. 12.). Nezávisí na onnxruntime, druhý rozpoznávač je tedy i v buildu `--without-piper`. Instalátor s nimi má 88 MB (1.3.0 83 MB), instalace 352 MB, bez Piperu 256 MB.
+- **Ověřeno 27. 12.** na RX 9070 XT: 40 a pak všech 343 kusů Pepových nahrávek (dvakrát) se stejným textem jako v měření, paměť procesu 132 MB beze změny, zabití i zaseknutí procesu, vypnutá karta → procesor, celý balíček i model ve složce `Jiří Nový`. Testy `tests/test_core_check.py` (náhradní proces i skutečný `_worker` nad falešnou knihovnou). **Neověřeno:** jiné karty (NVIDIA, Intel, integrované, plná paměť), skutečný reset ovladače, hodiny běhu, instalace z instalátoru, živý Orbit.
+- Licence modelu CC BY 4.0 (NVIDIA): jméno a licence jsou v textu přepínače (tooltip by připojení Clauda smazalo)
+  a v `THIRD_PARTY_NOTICES.md`.
 - Historie: `unchecked` = text před opravou v okně, `checked` = oprava, která se do okna nedostala, `second` = text
   Canary; okno Historie ukáže „Před kontrolou přepisu: …“ nebo „V okně zůstalo: …“. Data pro měření na vlastním hlase
   (`build/eval_dictation.py`).
@@ -511,6 +517,21 @@ jako výš. Párové srovnání s bootstrapem (95% interval rozdílu WER):
   jiných programů (chrome, …)“, nejvýš jednou za minutu. Ověřeno na Pepově odsunutém tlačítku (vrátilo se) a na
   odsunutém panelu druhého monitoru (detekce), testy `tests/test_ui_on_top.py` se skutečnými okny mimo obrazovku.
 
+### Pohyb (od 27. 12., `app/motion.py`)
+- Cíl: UI má působit měkce a plynule a vypadat stejně. Dřív animace běžely na obyčejném `QTimer` 33 ms, který Windows spouští po ~48 ms (21 snímků/s), a každý snímek kreslil celé okno (4–6 ms). Teď jedny přesné hodiny po 16 ms (`motion._Clock`, `Qt.PreciseTimer`) společné pro tlačítko, pilulku i bubliny; běží, jen když se něco hýbe, v klidu žádný časovač a žádné kreslení.
+- Hodnoty jsou kriticky tlumené pružiny (`motion.Spring`: nepřestřelí a nový cíl v půlce naváže bez skoku), barvy `motion.Fade`. Pozdní snímek posune pohyb nejvýš o 50 ms (`MAX_DT`), barvy jdou podle skutečného času: červená mikrofonu nesmí zůstat déle jen proto, že UI mělo práci.
+- **Kreslí se jen to, co se hýbe** (`FloatingButton._tick`, `paintEvent`): čtverec mikrofonu, reproduktoru, čip, řádek. Kruhy se kreslí dřív než panel: ať se v panelu pokazí cokoli, červená otevřeného mikrofonu tam je.
+- **Soukromí**: červená je hned v prvním snímku po otevření mikrofonu (70 % barvy, zbytek do 90 ms, okno aspoň na 80 % průhlednosti, `LISTENS_OPACITY`), i ze zprůhledněného nebo zbaleného tlačítka, uprostřed animace a u agenta. Oranžová → šedá trvá 0,16 s (`DONE`), prochází hnědou a delší přechod by byl vidět.
+- **Od puštění klávesy k textu jako jeden pohyb**: puštění = prstenec hned dosedne (`let_go`, červená zůstává, dokud se mikrofon nezavře), pak oranžová s obloukem, pilulka se vysune z tlačítka (nejdřív jen dráha s měsíčkem, po 0,3 s slova), slova se prolínají a s textem v okně se dráha uzavře ve fajfku (`StatusChip.tick_off`, 0,62 s) a zmizí v tlačítku. Pilulka přijde až 450 ms po zavření mikrofonu (0,7 s po puštění): text do 0,7 s = žádná pilulka ani fajfka, do ~1 s jen dráha a fajfka, slova až když je čas je přečíst. Fajfka na tlačítku u rychlých diktátů není schválně: potvrzením je sám text a zelené bliknutí po každém diktátu by rušilo barvy, které něco znamenají.
+- **Fajfka jen za napsaný text** (`_put_text` vrací True jen když text opravdu šel do okna → `_landed` → `button.landed()`): ne za schránku, jiné okno, odmítnuté klávesy, výjimku, povel („Smaž to“, „Vlož to znovu“), úpravu hlasem, agenta, zrušenou nahrávku, ani když se další diktát ještě přepisuje nebo už říká.
+- **Malování nikdy nestojí diktát**: `_insert_text` nejdřív vloží text a tlačítko překreslí až potom (chyba se jen zaloguje), `_finish_recording` zařadí přepis před `refresh()`. Snímek, který selže, se zaloguje jednou a animace skočí na konec (`_settle`).
+- **Změna panelu** (řádek relace přibude, zmizí, změní stav, limit, barva vzhledu): starý obrázek přejde v nový (`motion.PanelMorph`): co je v obou, se posune, nové se objeví, staré zmizí. Jedna změna = jeden přechod; točení šroubováků, měsíc agenta, světlo pod myší ani odpočet v hlavičce žádný nespustí (`_same_picture`). Okno má na straně od kruhů průhlednou rezervu (`_slack`, `ROOM` 54 px, nejvýš 260, jen po okraj obrazovky), aby se při změně počtu řádků nemuselo hýbat: dřív se pohnulo pokaždé (60 z 60) a ~6 ms byl vidět starý obrázek na špatném místě. Kliky v rezervě jdou do okna pod ní. Kliky, tooltipy a tažení jdou během přechodu podle toho, co je pod myší nakreslené (`_at`, `PanelMorph.rest`).
+- **Bublina se otevře z pilulky nebo z předchozí bubliny** (`ui.Handover`, `Bubble.show_near(…, out_of)`): stará zmizí, až je nová na obrazovce. Světlo pod myší na čipech, tečkách, řádcích relací a reproduktoru.
+- S vypnutými animacemi Windows (`foldfx.animations_on`) se všechno přepne naráz a nic neběží.
+- Změřeno 27. 12. (okno mimo obrazovku, medián 3 běhů, dřív → teď): snímky 48,5 → 16,0 ms (p95 16,6), kreslení při nahrávání 5,2 → 0,5 ms, při přepisu 4,6 → 0,3 ms, CPU při nahrávání 12,7 → 5,9 %, při přepisu 11,7 → 4,2 %, s pilulkou 12,0 → 8,3 %, agent přemýšlí 10,4 → 7,8 %, v klidu 0. Dražší: šroubováky pracujících relací 0,8 → 2,5 % (u zprůhledněného tlačítka 0,6 → 0,8 %) a změna řádků každých 500 ms 1,0 → 5,4 %. 241 diktátů za sebou nenechalo žádný časovač, okno ani paměť navíc. Ustálený vzhled je v 15 stavech na pixel stejný jako dřív.
+- Chyby prototypu, ať se nevrátí: zbalená ikonka probleskla červeně při každé změně stavu se zavřeným mikrofonem; klik při křížení řádků šel do špatné relace; záře agenta o 1 px přes hranu panelu spouštěla další přechod; malíř neukončený po výjimce v `paintEvent` nechal okno nenakreslené.
+- Testy `tests/test_ui_motion.py` (hodiny posouvané ručně, skutečné pixely offscreen okna). Srovnávat obrázky panelu před a po jen ve stejné minutě, hlavička ukazuje čas. Neověřeno: jak to vypadá v pohybu na Pepově monitoru, skutečný diktát v běžícím Orbitu, přesun mezi monitory s různým měřítkem (jen napodobeno).
+
 ### Relace Claude Code (`show_sessions`, `speak_answers`)
 - Pepa pouští Claude Code přes `cmd.exe` z Průzkumníka, **každá relace má vlastní okno Windows Terminalu**
   (defterm handoff). Proces: `claude.exe ← cmd.exe ← explorer.exe`. Konzole relace je skryté `PseudoConsoleWindow`,
@@ -613,7 +634,7 @@ jako výš. Párové srovnání s bootstrapem (95% interval rozdílu WER):
 - **Stavy v panelu** (od 8. 10., Pepa: jen „hotovo“ a „pracuje“, poznat „na první dobrou“, ne křiklavé barvy):
   „v klidu“ (`idle`) se ukazuje jako „hotovo“ (`STATE_LABELS`, zelená tečka; vnitřní stav `idle` zůstává kvůli
   oznámením). Před stavem ikonka: u „pracuje“ kreslený šroubováček s modrou rukojetí, který se kroutí jako při
-  šroubování (`ui._screwdriver`, `_work_timer` po 80 ms jen dokud nějaká relace pracuje), u „hotovo“ zelená fajfka
+  šroubování (`ui._screwdriver`, `_work_timer` po 50 ms, u zprůhledněného tlačítka po 100 ms, jen dokud nějaká relace pracuje), u „hotovo“ zelená fajfka
   (E73E). „Pracuje“ má světlý text, „hotovo“ tlumený. „Čeká na tebe“ a „chyba“ zůstaly (chtějí uživatele). Animace
   překresluje jen čtverečky 16 px se šroubováky (`_only_work_icons`/`_paint_work_icons`: pozadí panelu
   `CompositionMode_Source` + šroubovák), 0,12 ms místo ~2 ms celého panelu.
@@ -633,7 +654,8 @@ jako výš. Párové srovnání s bootstrapem (95% interval rozdílu WER):
   panelu s ocáskem k tlačítku mikrofonu (na straně ke středu obrazovky, horní hranou u horní hrany kruhu, aby
   nezakryla panel). Barevná ikona podle druhu: hotovo zeleně ✓, čeká oranžově ?, chyba červeně !, info modře.
   U relací je nadpis název relace, vpravo stav, text jsou první 2 věty odpovědi (max. 4 řádky). Klik = přepnutí
-  do relace, pravý klik = zavřít, najetí myší ji podrží. Zmizí po 7 s (čeká 12 s, chyba 10 s), naráz je jen jedna.
+  do relace, pravý klik = zavřít, najetí myší ji podrží. Zmizí po 7 s (čeká 12 s, chyba 10 s), naráz je jen jedna;
+  nová se otevře z předchozí nebo z pilulky vedle kruhů (viz Pohyb).
   Tlačítko se po dobu bubliny nezprůhlední. Když je tlačítko skryté, bublina je vpravo dole bez ocásku.
 - Zvuky bublin (`winutil._chime`, měkké tóny jako kalimba): hotovo G5 → C6, čeká C6 C6 (zaklepání), chyba
   C6 → G5, info A5. Při hře/prezentaci na celou obrazovku (`SHQueryUserNotificationState`) se místo bubliny použije
@@ -1231,7 +1253,8 @@ jako výš. Párové srovnání s bootstrapem (95% interval rozdílu WER):
   Y“** (i „oprav/přepiš/změň X na Y“, „místo X napiš Y“) udělá Orbit sám, když X najde (`editing.find`: celá slova,
   bez diakritiky, podobnost ≥ 0,75, všechny stejné výskyty, velké písmeno na začátku věty); jinak **Claude**
   (`rewrite.Rewriter`: `claude -p --safe-mode --model sonnet --effort low`, JSON `{text, problem}`), spuštěný už při
-  stisku (`claude_cli.Prepared`), takže po puštění trvá 3–6 s (měřeno 8. 10.). **Od 24. 10. jde zadání jako
+  stisku (`claude_cli.Prepared`), takže po puštění trvá 3–6 s (měřeno 8. 10.; od 27. 12. o 0,5–1,1 s míň: odpověď se
+  bere s událostí `result`, na konec procesu se nečeká). **Od 24. 10. jde zadání jako
   stream-json** (`--input-format stream-json`, výsledek z události `result`): Claude Code 2.1.310 s obyčejným stdin
   skončí, když do 3 s nic nepřijde („no stdin data received in 3s“), a pokyn se řekne a přepíše za déle, takže každá
   úprava přes Clauda by selhala (ověřeno: čekání 6 s = chyba, 2 s v pořádku; se stream-json 6 s v pořádku).
@@ -1616,7 +1639,7 @@ jako výš. Párové srovnání s bootstrapem (95% interval rozdílu WER):
 ## Instalátor a distribuce (od 3. 10.)
 
 - Pepa chce Orbit dát kamarádům a později ho rozdávat ve velkém, proto jeden soubor **`Orbit-Setup-<verze>.exe`**
-  (~82 MB), který funguje na čistých Windows 10 (1809+) / 11 x64 bez práv správce a bez čehokoli předinstalovaného.
+  (~88 MB, vydaná 1.3.0 83 MB), který funguje na čistých Windows 10 (1809+) / 11 x64 bez práv správce a bez čehokoli předinstalovaného.
   Podrobnosti stavby, verzí a ověřování jsou v `build/README.md`.
 - **Stavba** (z `.venv`, poprvé stahuje MSYS2, Python, wheely a Inno Setup do `build/cache` a `build/tools`):
   ```
@@ -1626,7 +1649,7 @@ jako výš. Párové srovnání s bootstrapem (95% interval rozdílu WER):
   Výstup `build\output\Orbit-Setup-<app/version.py>.exe`. Skript balíček zkontroluje (chybějící DLL proti čistým
   Windows, `verify_bundle.py` jeho vlastním Pythonem: importy, dialog nastavení offscreen, hlasy, hook) a teprve pak
   zavolá Inno Setup. Před vydáním zvednout `VERSION` v `app/version.py`.
-- **Balíčky Pythonu jsou zamčené** (od 7. 10.): `BUNDLE_LOCK` v `build/build_installer.py` má všech 21 wheelů
+- **Balíčky Pythonu jsou zamčené** (od 7. 10.): `BUNDLE_LOCK` v `build/build_installer.py` má všech 23 wheelů
   s SHA-256 (win_amd64, cp313), pip je instaluje s `--require-hashes --no-deps`. Proč: `requirements.txt` hlídá jen
   přímé závislosti, urllib3, idna, certifi, protobuf… by šly do instalátoru v té verzi, kterou PyPI zrovna má. Po
   změně `requirements.txt` build skončí s hláškou, pak `.venv\Scripts\python.exe build\build_installer.py
@@ -1644,7 +1667,7 @@ jako výš. Párové srovnání s bootstrapem (95% interval rozdílu WER):
 - **Co instalátor dělá** (`installer/orbit.iss`): instalace jen pro uživatele do `%LOCALAPPDATA%\Programs\Orbit`
   (pevné `AppId`, česky, na anglických Windows anglicky): `runtime\` (Python 3.13.7 embeddable + balíčky, PySide6
   zmenšený z 640 MB na 46 MB jen na moduly, které `app\` importuje), `app\`, `Orbit.pyw`, `assets\`, `whisper\`,
-  `licenses\`, `THIRD_PARTY_NOTICES.md`; celkem ~294 MB (bez Piperu ~198 MB). Modely v něm
+  `licenses\`, `THIRD_PARTY_NOTICES.md`; celkem ~352 MB (bez Piperu ~256 MB). Modely v něm
   nejsou, stahuje je průvodce do datové složky `%LOCALAPPDATA%\Orbit` (`paths.py`). Zástupce v nabídce Start,
   na ploše jen na přání, po instalaci „Spustit Orbit“ (ne při tiché instalaci). Aktualizace nejdřív smaže
   `runtime\Lib`, `app\`, `assets\`, `whisper\`, ať nezůstanou soubory, které nová verze nemá. Data zůstávají.
@@ -1736,7 +1759,7 @@ jako výš. Párové srovnání s bootstrapem (95% interval rozdílu WER):
   ```
   Whisper server při zabití aplikace skončí sám (Job object).
 - Kontrola kódu: `.venv\Scripts\python.exe -m pyflakes app Orbit.pyw tests`.
-- **Testy** (od 7. 10., stdlib `unittest`, 406 testů, ~110 s): `.venv\Scripts\python.exe -m unittest discover -s tests`
+- **Testy** (od 7. 10., stdlib `unittest`, 487 testů, ~140 s; po částech naráz ~20 s): `.venv\Scripts\python.exe -m unittest discover -s tests`
   (jen část: `-p "test_core*.py"`, `test_claude*`, `test_dist*`, `test_ui*`; `test_ui_*` zkouší metody `Dictation`
   na stubu a `VoiceAgent` s falešným procesem, bez Clauda). Samy si nastaví `ORBIT_DATA_DIR`/`ORBIT_CLAUDE_DIR`
   na dočasné složky a uklidí po sobě. Nespouští `claude` ani whisper-server (místo něj malý server v Pythonu), klávesy
@@ -1964,6 +1987,10 @@ jako výš. Párové srovnání s bootstrapem (95% interval rozdílu WER):
   turbo 10,4 %, s kontrolou přepisu 4,7 %; VoxPopuli 12,7 → 9,4 % v poznámce), otázka o slabší grafice taky; „Kolik
   Orbit stojí?“ říká, kolik tokenů bere kontrola (~2 500 Haiku na diktát, ~0,0003 $ podle ceníku API). Popis videu
   pro čtečky obrazovky zmiňuje novou scénu.
+- **S příští verzí opravit na webu** (web zatím popisuje vydanou 1.3.0, proto se 27. 12. neměnil): druhý rozpoznávač
+  „na procesoru“ → na grafice a „4 GB místa navíc“ → 1,1 GB (karta Kontrola přepisu, Jak přesně píše), v otázce „Kolik
+  Orbit stojí?“ cena kontroly (Sonnet ~0,004 $ na diktát podle ceníku API, dřív Haiku ~0,0003 $). Číslo 4,7 % je
+  měřené s dřívější kontrolou (Haiku, Canary v plné přesnosti), před vydáním změřit znovu.
 - Stránka odkazuje na GitHub (menu, instalace, otázka „Kolik Orbit stojí?“, patička).
   Bez `--installer` se nahrají jen změněné soubory stránky. Podrobnosti a FTP (FTPS přes `ftp.m-tex.cz`, heslo
   v `~/m-tex/private/ftp.netrc`, Windows curl useknul soubory) v `web/README.md`.
@@ -2071,5 +2098,5 @@ Další náměty jsou v reportu `reports/Diktovací nástroje a podněty pro Orb
 3. Z reportu: Esc během držení klávesy zahodí nahrávku, klávesa pro „Odešli“ podle
    aplikace, whisper.cpp 1.9.5 (opravy Flash Attention ve Vulkanu) změřit na nahrávkách, agent čte odpověď od
    první hotové věty. (Ticho za posledním slovem od 24. 10. řeší `trim_tail`, Silero VAD už není potřeba.)
-4. Canary rychleji: na grafice s fp16 enkodérem a dekodérem s cache (Masterx export má `decoder-kv`/`cross-kv`),
-   nebo až ho umí whisper.cpp (od 1.9.0 umí Parakeet); oprava by přišla o ~1 s dřív.
+4. Zrychlení, která 27. 12. zůstala stranou: začít přepisovat poslední kus už při 0,3 s ticha, dokud je klávesa ještě
+   držená (simulace −0,2 s), a kontrolovat hotové kusy už během mluvení (kusy ale ztratily opravu v 7 z 34 diktátů).

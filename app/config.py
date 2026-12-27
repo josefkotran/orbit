@@ -36,7 +36,7 @@ DEFAULTS = {
     # after a dictation is typed, Claude reads its text and the misheard words are fixed in the window (check.py).
     # Off for new users: text goes to Claude.
     "check_transcripts": False,
-    "second_opinion": False,  # ... with Canary's transcript next to Whisper's (canary.py, a 4 GB download)
+    "second_opinion": False,  # ... with Canary's transcript next to Whisper's (canary.py, a 1.1 GB download)
     # ... before the text goes in: where Whisper and Canary differ, Claude's fix is waited for (a few seconds) and the
     # fixed text is typed, instead of the wrong one first and the fix after it
     "check_first": True,
